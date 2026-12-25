@@ -14,7 +14,9 @@ use std::collections::HashMap;
 
 use serde::de::DeserializeOwned;
 
-use crate::api::model::{LocalModelsStatus, SessionsResponse, StatusResponse};
+use crate::api::model::{
+    LocalModelsStatus, ModelOptionsResponse, SessionsResponse, StatusResponse,
+};
 
 /// An API transport error. Kept coarse on purpose — the UI distinguishes "couldn't reach the
 /// backend" from "the backend answered with an error", which is all the panes need to decide
@@ -83,6 +85,11 @@ impl<T: Transport> ApiClient<T> {
     /// A page of conversation summaries for the chat sidebar (recency order, archived excluded).
     pub fn list_sessions(&self, limit: u32) -> Result<SessionsResponse, ApiError> {
         self.get_json(&format!("/api/sessions?limit={limit}&offset=0"))
+    }
+
+    /// The model picker catalog.
+    pub fn model_options(&self) -> Result<ModelOptionsResponse, ApiError> {
+        self.get_json("/api/model/options")
     }
 
     /// GET `path` and decode the JSON body into `R`, mapping a non-2xx status to [`ApiError::Status`].

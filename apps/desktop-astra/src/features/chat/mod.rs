@@ -27,20 +27,6 @@ const COMPOSER_HEIGHT: f32 = 96.0;
 /// Space the area heading occupies.
 const HEADING_HEIGHT: f32 = 56.0;
 
-/// Stateless entry for the shell dispatcher: the heading plus an empty transcript. The live app
-/// uses [`conversation_view`] with real messages.
-#[must_use]
-pub fn view(palette: Palette) -> impl View {
-    VStack::new(12.0)
-        .push(area_heading(
-            AREA_LABEL,
-            "Conversations with your agent.",
-            palette,
-        ))
-        .push(transcript(&[], 600.0, 360.0, palette))
-        .fill_max_size()
-}
-
 /// The live chat view: a session sidebar on the left, the active conversation (transcript +
 /// composer) on the right. `on_submit` sends a message; `on_select_session` opens a conversation.
 #[must_use]

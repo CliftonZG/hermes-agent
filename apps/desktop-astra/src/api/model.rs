@@ -134,6 +134,44 @@ pub struct SessionsResponse {
     pub sessions: Vec<SessionSummary>,
 }
 
+/// A selectable model in the Models picker: a `provider`/`model` pair with optional metadata.
+/// Modeled from the `model`/`provider`/`effective_context_length` fields the backend reports.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ModelOption {
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub effective_context_length: Option<u32>,
+    /// Whether this model is configured/available (vs listed-but-unconfigured).
+    #[serde(default)]
+    pub configured: bool,
+}
+
+impl ModelOption {
+    /// `provider/model` — the stable id used for selection and display.
+    #[must_use]
+    pub fn qualified_id(&self) -> String {
+        format!("{}/{}", self.provider, self.model)
+    }
+
+    /// A human context-window label ("128K ctx") when known, else empty.
+    #[must_use]
+    pub fn context_label(&self) -> String {
+        match self.effective_context_length {
+            Some(n) if n >= 1000 => format!("{}K ctx", n / 1000),
+            Some(n) => format!("{n} ctx"),
+            None => String::new(),
+        }
+    }
+}
+
+/// `GET /api/model/options` — the model picker catalog.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct ModelOptionsResponse {
+    #[serde(default)]
+    pub models: Vec<ModelOption>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +213,39 @@ mod tests {
         assert_eq!(resp.sessions.len(), 2);
         assert!(resp.sessions[0].pinned);
         assert_eq!(resp.sessions[1].display_title(), "hello there");
+    }
+
+    #[test]
+    fn model_option_qualified_id_and_context_label() {
+        let m = ModelOption {
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            effective_context_length: Some(128_000),
+            configured: true,
+        };
+        assert_eq!(m.qualified_id(), "openai/gpt-4o");
+        assert_eq!(m.context_label(), "128K ctx");
+
+        let unknown_ctx = ModelOption {
+            effective_context_length: None,
+            ..m
+        };
+        assert_eq!(unknown_ctx.context_label(), "");
+    }
+
+    #[test]
+    fn model_options_response_parses() {
+        let json = r#"{"models":[
+            {"provider":"openai","model":"gpt-4o","effective_context_length":128000,"configured":true},
+            {"provider":"anthropic","model":"claude"}
+        ]}"#;
+        let resp: ModelOptionsResponse = serde_json::from_str(json).expect("model options parse");
+        assert_eq!(resp.models.len(), 2);
+        assert!(resp.models[0].configured);
+        assert!(
+            !resp.models[1].configured,
+            "missing configured defaults to false"
+        );
     }
 
     #[test]

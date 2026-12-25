@@ -11,23 +11,6 @@ use crate::theme::{Mode, Palette};
 
 pub const AREA_LABEL: &str = "Settings";
 
-/// Stateless entry for the shell dispatcher (before the app binds its settings signals).
-#[must_use]
-pub fn view(palette: Palette) -> impl View {
-    VStack::new(16.0)
-        .push(area_heading(
-            AREA_LABEL,
-            "Profiles, appearance, and application preferences.",
-            palette,
-        ))
-        .push(section(
-            "Appearance",
-            appearance_placeholder(palette),
-            palette,
-        ))
-        .fill_max_size()
-}
-
 /// The live settings view. `mode` is the current theme mode; `on_toggle_theme` flips it.
 #[must_use]
 pub fn settings_view(
@@ -82,13 +65,6 @@ fn theme_row(mode: Mode, palette: Palette, on_toggle_theme: impl Fn() + 'static)
         )
         .align_items(CrossAlign::Center)
         .fill_width()
-}
-
-/// Placeholder body for the stateless `view` (no live mode to reflect).
-fn appearance_placeholder(palette: Palette) -> impl View {
-    text("Theme and accent settings.")
-        .font_size(14.0)
-        .foreground(palette.text_muted)
 }
 
 #[cfg(test)]

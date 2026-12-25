@@ -129,5 +129,11 @@ missing, what was added, the test that proves it.
 - [x] **Settings pane (Appearance)** — sectioned settings layout with a working Dark/Light theme
   toggle bound to the app's `mode` signal (flipping it repaints the whole app). 2 tests. Remaining
   settings groups (profiles, general) slot into the same section scaffold.
-- [ ] Models pane
-- [ ] Live fetch loop + real prompt/stream protocol
+- [x] **Models pane** — the model picker. `ModelOption` model (`qualified_id` `provider/model`,
+  `context_label`) + `ApiClient::model_options`. A selectable catalog list (active model
+  `aria-selected`, configured/context caption); selecting sets the active model. 4 pane tests + 2
+  model/client tests. Also removed the now-superseded stateless placeholder `view`s and the
+  `view_for` dispatcher — every destination routes to a live, data-bound pane via `app::content_for`.
+- [ ] Live fetch loop — drive every pane from a real `ApiClient` (HTTP transport + refresh tick)
+- [ ] Real prompt/stream protocol (gateway WebSocket) for live assistant replies
+- [ ] Native host (window lifecycle, tray, deep links, updater)

@@ -9,7 +9,7 @@ use astra::reactive::CxSignal;
 
 use std::rc::Rc;
 
-use crate::api::model::{LocalModelsStatus, SessionSummary};
+use crate::api::model::{LocalModelsStatus, ModelOption, SessionSummary};
 use crate::features;
 use crate::features::chat::message::{ChatMessage, Role};
 use crate::features::local_models::Action as LocalModelsAction;
@@ -40,6 +40,10 @@ pub struct AppState {
     pub sessions: CxSignal<Rc<Vec<SessionSummary>>>,
     /// The currently open session id, if any.
     pub active_session: CxSignal<Option<String>>,
+    /// The model picker catalog.
+    pub models: CxSignal<Rc<Vec<ModelOption>>>,
+    /// The active global model's qualified id (`provider/model`), if set.
+    pub active_model: CxSignal<Option<String>>,
 }
 
 impl AppState {
@@ -53,6 +57,8 @@ impl AppState {
             messages: signal(Rc::new(Vec::new())),
             sessions: signal(Rc::new(Vec::new())),
             active_session: signal(None),
+            models: signal(Rc::new(Vec::new())),
+            active_model: signal(None),
         }
     }
 }
@@ -88,8 +94,26 @@ fn content_for(state: AppState, dest: Destination, palette: Palette) -> astra::w
         Destination::Chat => chat_content(state, palette).into_node(&mut next),
         Destination::LocalModels => local_models_content(state, palette).into_node(&mut next),
         Destination::Settings => settings_content(state, palette).into_node(&mut next),
-        other => features::view_for(other, palette),
+        Destination::Models => models_content(state, palette).into_node(&mut next),
     }
+}
+
+/// Models pane bound to the catalog + active-model signals. Selecting a row sets the active model.
+fn models_content(state: AppState, palette: Palette) -> astra::widgets::ViewNode {
+    use astra::widgets::View;
+    let mut next = 0;
+    let models = state.models.get();
+    let active = state.active_model.get();
+    let active_sig = state.active_model;
+    features::models::models_view(
+        &models,
+        active.as_deref(),
+        CONTENT_W,
+        CONTENT_H,
+        palette,
+        move |qualified_id| active_sig.set(Some(qualified_id)),
+    )
+    .into_node(&mut next)
 }
 
 /// Settings pane bound to the theme mode signal: the Dark-theme toggle flips `mode`, repainting
