@@ -69,6 +69,32 @@ impl Default for AppState {
     }
 }
 
+/// Populate `state`'s data signals from the backend via `client`. Best-effort per domain: a
+/// failed call leaves that signal unchanged (and is returned for logging) rather than failing the
+/// whole load, so one dead endpoint doesn't blank the UI. Returns the errors encountered.
+///
+/// Call once after the backend is reachable, and on a refresh tick. Synchronous by design — the
+/// `Transport` is blocking; a live app runs this off the UI thread and writes signals back on it.
+pub fn load_into<T: crate::api::client::Transport>(
+    client: &crate::api::client::ApiClient<T>,
+    state: AppState,
+) -> Vec<crate::api::client::ApiError> {
+    let mut errors = Vec::new();
+    match client.local_models_status() {
+        Ok(status) => state.local_models.set(Some(status)),
+        Err(e) => errors.push(e),
+    }
+    match client.list_sessions(50) {
+        Ok(page) => state.sessions.set(std::rc::Rc::new(page.sessions)),
+        Err(e) => errors.push(e),
+    }
+    match client.model_options() {
+        Ok(cat) => state.models.set(std::rc::Rc::new(cat.models)),
+        Err(e) => errors.push(e),
+    }
+    errors
+}
+
 /// Build the root view for `state`. Pure in `state`: given the same signals it produces the same
 /// tree, so it can be mounted by `run_app` or driven headlessly in tests.
 #[must_use]
@@ -355,6 +381,65 @@ mod tests {
                 .iter()
                 .any(|n| n.label == "You: what time is it?"),
             "the submitted message should appear in the transcript"
+        );
+    }
+
+    #[test]
+    fn load_into_populates_signals_from_the_backend() {
+        use crate::api::client::{ApiClient, FakeTransport};
+
+        let transport = FakeTransport::new()
+            .with_ok(
+                "/api/local-models/status",
+                r#"{"enabled":true,"runtime_installed":true,"server_running":true}"#,
+            )
+            .with_ok(
+                "/api/sessions?limit=50&offset=0",
+                r#"{"sessions":[{"id":"s1","title":"First chat","message_count":3}]}"#,
+            )
+            .with_ok(
+                "/api/model/options",
+                r#"{"models":[{"provider":"openai","model":"gpt-4o","configured":true}]}"#,
+            );
+        let client = ApiClient::new(transport);
+
+        let state = AppState::new();
+        let errors = load_into(&client, state);
+        assert!(errors.is_empty(), "all three fakes succeed: {errors:?}");
+        assert_eq!(
+            state.local_models.get().expect("status").readiness_label(),
+            "Running"
+        );
+        assert_eq!(state.sessions.get().len(), 1);
+        assert_eq!(state.sessions.get()[0].display_title(), "First chat");
+        assert_eq!(state.models.get().len(), 1);
+    }
+
+    #[test]
+    fn load_into_is_resilient_to_a_failing_endpoint() {
+        use crate::api::client::{ApiClient, FakeTransport};
+
+        // Sessions succeeds; the other two fail at the transport. The good one still lands.
+        let transport = FakeTransport::new()
+            .with_ok(
+                "/api/sessions?limit=50&offset=0",
+                r#"{"sessions":[{"id":"s1","title":"Kept","message_count":1}]}"#,
+            )
+            .with_transport_failure("/api/local-models/status", "down")
+            .with_transport_failure("/api/model/options", "down");
+        let client = ApiClient::new(transport);
+
+        let state = AppState::new();
+        let errors = load_into(&client, state);
+        assert_eq!(errors.len(), 2, "two endpoints failed");
+        assert_eq!(
+            state.sessions.get().len(),
+            1,
+            "the healthy endpoint still populated"
+        );
+        assert!(
+            state.local_models.get().is_none(),
+            "failed endpoint left its signal unchanged"
         );
     }
 

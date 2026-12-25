@@ -134,6 +134,11 @@ missing, what was added, the test that proves it.
   `aria-selected`, configured/context caption); selecting sets the active model. 4 pane tests + 2
   model/client tests. Also removed the now-superseded stateless placeholder `view`s and the
   `view_for` dispatcher — every destination routes to a live, data-bound pane via `app::content_for`.
-- [ ] Live fetch loop — drive every pane from a real `ApiClient` (HTTP transport + refresh tick)
+- [x] **Live backend load** — a dependency-free blocking HTTP/1.1 transport (`api::http`) over
+  `std::net` for the localhost gateway, and `app::load_into(client, state)` that populates the
+  local-models / sessions / models signals (best-effort per domain; a dead endpoint leaves its
+  signal unchanged). `main` does a one-shot load when `HERMES_API` (`host:port`, plus optional
+  `HERMES_API_KEY`) is set, else opens empty. 4 transport tests + 2 load tests.
+- [ ] Refresh tick / off-thread loads (the load is currently one-shot at startup)
 - [ ] Real prompt/stream protocol (gateway WebSocket) for live assistant replies
 - [ ] Native host (window lifecycle, tray, deep links, updater)

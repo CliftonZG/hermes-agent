@@ -10,6 +10,7 @@
 //! a separate, later increment. This increment covers the request/response REST calls the shell
 //! and status panes need.
 
+#[cfg(test)]
 use std::collections::HashMap;
 
 use serde::de::DeserializeOwned;
@@ -57,6 +58,7 @@ pub trait Transport {
     fn get(&self, path: &str) -> Result<RawResponse, ApiError>;
     /// POST `body` (already-serialized JSON) to `path`. Used by the first mutating endpoint
     /// (e.g. `/api/model/set`) in an upcoming increment; part of the transport contract now.
+    #[allow(dead_code)]
     fn post(&self, path: &str, body: String) -> Result<RawResponse, ApiError>;
 }
 
@@ -72,7 +74,9 @@ impl<T: Transport> ApiClient<T> {
         Self { transport }
     }
 
-    /// `GET /api/status` — backend liveness.
+    /// `GET /api/status` — backend liveness. Consumed by the status/update banner (upcoming);
+    /// not part of the initial data load yet.
+    #[allow(dead_code)]
     pub fn status(&self) -> Result<StatusResponse, ApiError> {
         self.get_json("/api/status")
     }
@@ -113,12 +117,14 @@ fn decode<R: DeserializeOwned>(resp: RawResponse) -> Result<R, ApiError> {
 
 /// A hermetic transport for tests: maps a path to a canned [`RawResponse`], or a transport error
 /// for paths configured to fail. No network, fully deterministic.
+#[cfg(test)]
 #[derive(Default)]
 pub struct FakeTransport {
     get_responses: HashMap<String, RawResponse>,
     fail_paths: HashMap<String, String>,
 }
 
+#[cfg(test)]
 impl FakeTransport {
     #[must_use]
     pub fn new() -> Self {
@@ -159,6 +165,7 @@ impl FakeTransport {
     }
 }
 
+#[cfg(test)]
 impl Transport for FakeTransport {
     fn get(&self, path: &str) -> Result<RawResponse, ApiError> {
         if let Some(msg) = self.fail_paths.get(path) {
