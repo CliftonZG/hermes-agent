@@ -112,9 +112,15 @@ The Python engine refactor (`hermes_cli/local_runtime/engines/` — `EngineStrat
 llamacpp) was cherry-picked onto this branch so the backend capability and its desktop UI live
 together. The Local Models pane surfaces it: `LocalModelsStatus` gained `engine` (active) and
 `available_engines` (catalog) fields, and the pane renders an **engine selector** — one
-`aria-selected` row per engine, installed/active-aware, selecting switches the active engine
-(optimistic; the backend set-engine POST lands with the other local-models writes). Older backends
-that don't report engines parse fine and the selector collapses.
+`aria-selected` row per engine, installed/active-aware, selecting switches the active engine. Older backends that don't report engines parse fine and the
+selector collapses.
+
+**Write endpoints wired.** Start/stop (`POST /api/local-models/server {action}`), install
+(`/runtime/install`), and set-engine (`/engine {engine}`) now hit the backend: pane actions update
+the status signal optimistically for instant feedback, then enqueue the mutation to a
+`MutationWorker` thread that POSTs off the UI thread (HTTP is blocking); the poller's next tick
+reconciles with the server, and a failed write logs via `ApiError`. The `Transport` trait's `post`
+and `FakeTransport`'s POST recording are now live.
 
 ## Session summary (autonomous run)
 

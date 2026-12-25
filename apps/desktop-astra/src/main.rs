@@ -21,10 +21,11 @@ use std::time::Duration;
 use api::client::ApiClient;
 use api::http::HttpTransport;
 use api::prompt::{decode_event, PromptTransport};
-use api::refresh::{drain_latest, Poller};
+use api::refresh::{drain_latest, MutationWorker, Poller};
 use api::ws::WsPromptTransport;
 use app::{
-    apply_snapshot, apply_stream_event, root_view, set_prompt_sender, AppState, SESSIONS_LIMIT,
+    apply_snapshot, apply_stream_event, root_view, set_local_models_sender, set_prompt_sender,
+    AppState, SESSIONS_LIMIT,
 };
 use astra_app::{run_app, AppConfig};
 use native::{apply_intent, AppIntent};
@@ -42,6 +43,7 @@ fn main() {
     // `_poller` is held for the process lifetime; dropping it stops the thread.
     let mut poller_rx = None;
     let mut _poller = None;
+    let mut _mutation_worker = None;
     let mut prompt_ws: Option<WsPromptTransport> = None;
     if let Ok(authority) = std::env::var("HERMES_API") {
         let bearer = std::env::var("HERMES_API_KEY").ok();
@@ -49,6 +51,13 @@ fn main() {
         let (poller, rx) = Poller::spawn(client, SESSIONS_LIMIT, REFRESH_INTERVAL);
         _poller = Some(poller);
         poller_rx = Some(rx);
+
+        // Local-models write worker: executes start/stop/install/set-engine POSTs off the UI
+        // thread; the poller's next tick reflects the result. The pane updates optimistically.
+        let write_client = ApiClient::new(HttpTransport::new(authority.clone(), bearer.clone()));
+        let (worker, mutation_tx) = MutationWorker::spawn(write_client);
+        set_local_models_sender(Some(mutation_tx));
+        _mutation_worker = Some(worker);
 
         // Connect the prompt stream. On success, hand the app an outbound sender so the chat
         // submit handler sends prompt.submit; its reply streams back as message.* events drained

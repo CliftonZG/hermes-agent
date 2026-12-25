@@ -44,6 +44,31 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+/// Start/stop action for the managed local server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerAction {
+    Start,
+    Stop,
+}
+
+impl ServerAction {
+    /// The wire value the backend expects.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ServerAction::Start => "start",
+            ServerAction::Stop => "stop",
+        }
+    }
+}
+
+/// The common `{ "ok": bool }` mutation response.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct OkResponse {
+    #[serde(default)]
+    pub ok: bool,
+}
+
 /// A raw JSON response: HTTP status plus body text. The transport does no decoding; the client
 /// decodes into typed models so the transport stays trivial to fake.
 pub struct RawResponse {
@@ -96,6 +121,38 @@ impl<T: Transport> ApiClient<T> {
         self.get_json("/api/model/options")
     }
 
+    /// Start or stop the managed local server. `POST /api/local-models/server {action}`.
+    pub fn set_local_server(&self, action: ServerAction) -> Result<OkResponse, ApiError> {
+        self.post_json(
+            "/api/local-models/server",
+            &serde_json::json!({ "action": action.as_str() }),
+        )
+    }
+
+    /// Install the local runtime. `POST /api/local-models/runtime/install`.
+    pub fn install_local_runtime(&self) -> Result<OkResponse, ApiError> {
+        self.post_json("/api/local-models/runtime/install", &serde_json::json!({}))
+    }
+
+    /// Switch the managed runtime's inference engine. `POST /api/local-models/engine {engine}` —
+    /// the REST surface for the pluggable-engine registry (`engine` config field).
+    pub fn set_local_engine(&self, engine: &str) -> Result<OkResponse, ApiError> {
+        self.post_json(
+            "/api/local-models/engine",
+            &serde_json::json!({ "engine": engine }),
+        )
+    }
+
+    /// POST `body` as JSON to `path` and decode the JSON response into `R`.
+    fn post_json<R: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<R, ApiError> {
+        let resp = self.transport.post(path, body.to_string())?;
+        decode(resp)
+    }
+
     /// GET `path` and decode the JSON body into `R`, mapping a non-2xx status to [`ApiError::Status`].
     fn get_json<R: DeserializeOwned>(&self, path: &str) -> Result<R, ApiError> {
         let resp = self.transport.get(path)?;
@@ -121,7 +178,10 @@ fn decode<R: DeserializeOwned>(resp: RawResponse) -> Result<R, ApiError> {
 #[derive(Default)]
 pub struct FakeTransport {
     get_responses: HashMap<String, RawResponse>,
+    post_responses: HashMap<String, RawResponse>,
     fail_paths: HashMap<String, String>,
+    /// Records (path, body) of every POST, so tests can assert what was sent.
+    posts: std::cell::RefCell<Vec<(String, String)>>,
 }
 
 #[cfg(test)]
@@ -163,6 +223,25 @@ impl FakeTransport {
         self.fail_paths.insert(path.to_owned(), message.to_owned());
         self
     }
+
+    /// Serve `body` with HTTP 200 for POST `path`.
+    #[must_use]
+    pub fn with_post_ok(mut self, path: &str, body: &str) -> Self {
+        self.post_responses.insert(
+            path.to_owned(),
+            RawResponse {
+                status: 200,
+                body: body.to_owned(),
+            },
+        );
+        self
+    }
+
+    /// Every (path, body) POSTed so far, in order.
+    #[must_use]
+    pub fn posts(&self) -> Vec<(String, String)> {
+        self.posts.borrow().clone()
+    }
 }
 
 #[cfg(test)]
@@ -182,10 +261,20 @@ impl Transport for FakeTransport {
         }
     }
 
-    fn post(&self, _path: &str, _body: String) -> Result<RawResponse, ApiError> {
-        Err(ApiError::Transport(
-            "POST not configured in FakeTransport".into(),
-        ))
+    fn post(&self, path: &str, body: String) -> Result<RawResponse, ApiError> {
+        self.posts.borrow_mut().push((path.to_owned(), body));
+        if let Some(msg) = self.fail_paths.get(path) {
+            return Err(ApiError::Transport(msg.clone()));
+        }
+        match self.post_responses.get(path) {
+            Some(r) => Ok(RawResponse {
+                status: r.status,
+                body: r.body.clone(),
+            }),
+            None => Err(ApiError::Transport(format!(
+                "no fake POST response configured for {path}"
+            ))),
+        }
     }
 }
 
@@ -248,6 +337,51 @@ mod tests {
             .local_models_status()
             .expect("local models status should decode");
         assert_eq!(st.readiness_label(), "Running");
+    }
+
+    #[test]
+    fn set_local_server_posts_the_action() {
+        let client = ApiClient::new(
+            FakeTransport::new().with_post_ok("/api/local-models/server", r#"{"ok":true}"#),
+        );
+        let resp = client
+            .set_local_server(ServerAction::Stop)
+            .expect("post ok");
+        assert!(resp.ok);
+    }
+
+    #[test]
+    fn set_local_engine_posts_the_engine_name() {
+        let client = ApiClient::new(
+            FakeTransport::new().with_post_ok("/api/local-models/engine", r#"{"ok":true}"#),
+        );
+        assert!(client.set_local_engine("uzu").expect("post ok").ok);
+        // The request carried the engine name in its JSON body.
+        let posts = client.transport.posts();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].0, "/api/local-models/engine");
+        let body: serde_json::Value = serde_json::from_str(&posts[0].1).unwrap();
+        assert_eq!(body["engine"], "uzu");
+    }
+
+    #[test]
+    fn install_local_runtime_posts_to_the_install_endpoint() {
+        let client = ApiClient::new(
+            FakeTransport::new()
+                .with_post_ok("/api/local-models/runtime/install", r#"{"ok":true}"#),
+        );
+        assert!(client.install_local_runtime().expect("post ok").ok);
+    }
+
+    #[test]
+    fn a_failing_write_surfaces_an_error() {
+        let client = ApiClient::new(
+            FakeTransport::new().with_transport_failure("/api/local-models/server", "down"),
+        );
+        assert!(matches!(
+            client.set_local_server(ServerAction::Start),
+            Err(ApiError::Transport(_))
+        ));
     }
 
     #[test]

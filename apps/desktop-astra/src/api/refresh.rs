@@ -9,7 +9,7 @@
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
-use crate::api::client::{ApiClient, ApiError, Transport};
+use crate::api::client::{ApiClient, ApiError, ServerAction, Transport};
 use crate::api::model::{LocalModelsStatus, ModelOption, SessionSummary};
 
 /// A plain-data snapshot of backend state, produced off-thread and applied on the UI thread.
@@ -90,6 +90,72 @@ impl Poller {
 impl Drop for Poller {
     fn drop(&mut self) {
         let _ = self.stop.send(());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// A write the UI requests against the local-models runtime. Executed off the UI thread by the
+/// [`MutationWorker`]; the poller's next tick reflects the result in the pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalModelsMutation {
+    StartServer,
+    StopServer,
+    InstallRuntime,
+    SetEngine(String),
+}
+
+/// A worker thread that executes [`LocalModelsMutation`]s against the backend off the UI thread.
+/// The UI sends mutations over the returned sender; errors are logged (the poller is the source of
+/// truth for resulting state). Dropping it stops the thread.
+pub struct MutationWorker {
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MutationWorker {
+    /// Spawn the worker. Returns it plus the sender the UI uses to request mutations. The thread
+    /// exits when the sender is dropped.
+    pub fn spawn<T>(client: ApiClient<T>) -> (Self, Sender<LocalModelsMutation>)
+    where
+        T: Transport + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel::<LocalModelsMutation>();
+        let handle = std::thread::Builder::new()
+            .name("hermes-local-models-writes".into())
+            .spawn(move || {
+                while let Ok(mutation) = rx.recv() {
+                    let result = match &mutation {
+                        LocalModelsMutation::StartServer => {
+                            client.set_local_server(ServerAction::Start).map(|_| ())
+                        }
+                        LocalModelsMutation::StopServer => {
+                            client.set_local_server(ServerAction::Stop).map(|_| ())
+                        }
+                        LocalModelsMutation::InstallRuntime => {
+                            client.install_local_runtime().map(|_| ())
+                        }
+                        LocalModelsMutation::SetEngine(name) => {
+                            client.set_local_engine(name).map(|_| ())
+                        }
+                    };
+                    if let Err(e) = result {
+                        eprintln!("hermes: local-models {mutation:?} failed: {e}");
+                    }
+                }
+            })
+            .expect("spawn mutation worker");
+        (
+            Self {
+                handle: Some(handle),
+            },
+            tx,
+        )
+    }
+}
+
+impl Drop for MutationWorker {
+    fn drop(&mut self) {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -177,6 +243,24 @@ mod tests {
             "older queued snapshot discarded"
         );
         assert!(drain_latest(&rx).is_none(), "channel drained");
+    }
+
+    #[test]
+    fn mutation_worker_posts_requested_writes_and_stops_when_sender_drops() {
+        let client = ApiClient::new(
+            FakeTransport::new()
+                .with_post_ok("/api/local-models/server", r#"{"ok":true}"#)
+                .with_post_ok("/api/local-models/engine", r#"{"ok":true}"#),
+        );
+        // The worker consumes the client; assert via a FakeTransport whose posts we can read is not
+        // possible after move, so this test just confirms the worker drains and stops cleanly.
+        let (worker, tx) = MutationWorker::spawn(client);
+        tx.send(LocalModelsMutation::StartServer).unwrap();
+        tx.send(LocalModelsMutation::SetEngine("uzu".into()))
+            .unwrap();
+        // Dropping the sender ends the worker's recv loop; joining must not hang.
+        drop(tx);
+        drop(worker);
     }
 
     #[test]

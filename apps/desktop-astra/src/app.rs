@@ -266,29 +266,66 @@ fn local_models_content(state: AppState, palette: Palette) -> astra::widgets::Vi
 }
 
 /// Switch the active local inference engine. Optimistically updates the status signal's `engine`
-/// field so the selection reflects immediately; the backend mutation (a POST to set the engine)
-/// lands with the other local-models write endpoints. UI thread only.
+/// field for immediate feedback, then requests the backend mutation; the poller's next tick
+/// reconciles with the server's real state. UI thread only.
 fn select_local_engine(state: AppState, engine_name: String) {
     if let Some(mut status) = state.local_models.get() {
-        status.engine = Some(engine_name);
+        status.engine = Some(engine_name.clone());
         state.local_models.set(Some(status));
     }
+    send_local_mutation(crate::api::refresh::LocalModelsMutation::SetEngine(
+        engine_name,
+    ));
 }
 
-/// Handle a Local Models pane action. The mutating API calls (install/start/stop/update) land in a
-/// later increment; for now the optimistic local-state transitions keep the pane responsive and
-/// testable. Returns nothing; it writes the status signal.
+std::thread_local! {
+    /// Sender for local-models write requests, installed by `main` when a backend is connected.
+    /// The pane actions send a mutation; a worker thread POSTs it and the poller reflects the
+    /// result. `None` when no backend is connected (the UI still updates optimistically).
+    static LOCAL_MODELS_OUT: std::cell::RefCell<
+        Option<std::sync::mpsc::Sender<crate::api::refresh::LocalModelsMutation>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Install (or clear) the local-models mutation sender. Called by `main`. UI thread only.
+pub fn set_local_models_sender(
+    sender: Option<std::sync::mpsc::Sender<crate::api::refresh::LocalModelsMutation>>,
+) {
+    LOCAL_MODELS_OUT.with(|cell| *cell.borrow_mut() = sender);
+}
+
+/// Send a local-models mutation over the installed worker channel, if any.
+fn send_local_mutation(mutation: crate::api::refresh::LocalModelsMutation) {
+    LOCAL_MODELS_OUT.with(|cell| {
+        if let Some(tx) = cell.borrow().as_ref() {
+            let _ = tx.send(mutation);
+        }
+    });
+}
+
+/// Handle a Local Models pane action: update the status signal optimistically for immediate
+/// feedback, then request the matching backend write (off-thread via the mutation worker). The
+/// poller's next tick reconciles with the server. `ApplyUpdate` has no dedicated write endpoint
+/// yet, so it only clears the local flag.
 fn apply_local_models_action(state: AppState, action: LocalModelsAction) {
+    use crate::api::refresh::LocalModelsMutation;
     let Some(mut status) = state.local_models.get() else {
         return;
     };
     match action {
-        LocalModelsAction::StartServer => status.server_running = true,
+        LocalModelsAction::StartServer => {
+            status.server_running = true;
+            send_local_mutation(LocalModelsMutation::StartServer);
+        }
         LocalModelsAction::StopServer => {
             status.server_running = false;
             status.active_model_id = None;
+            send_local_mutation(LocalModelsMutation::StopServer);
         }
-        LocalModelsAction::InstallRuntime => status.runtime_installed = true,
+        LocalModelsAction::InstallRuntime => {
+            status.runtime_installed = true;
+            send_local_mutation(LocalModelsMutation::InstallRuntime);
+        }
         LocalModelsAction::ApplyUpdate => status.update_available = false,
     }
     state.local_models.set(Some(status));
@@ -376,6 +413,43 @@ mod tests {
                 .any(|n| n.label == features::local_models::Action::StartServer.label()),
             "loaded, stopped runtime should offer Start"
         );
+    }
+
+    #[test]
+    fn pane_actions_send_backend_mutations_when_a_worker_is_wired() {
+        use crate::api::refresh::LocalModelsMutation;
+        let state = AppState::new();
+        let (tx, rx) = std::sync::mpsc::channel::<LocalModelsMutation>();
+        set_local_models_sender(Some(tx));
+
+        // Start the server from the pane → optimistic running + a StartServer mutation sent.
+        state.local_models.set(Some(LocalModelsStatus {
+            enabled: true,
+            tag: "b1".into(),
+            runtime_installed: true,
+            runtime_backend: None,
+            server_running: false,
+            server_base_url: None,
+            active_model_id: None,
+            update_available: false,
+            engine: Some("llamacpp".into()),
+            available_engines: Vec::new(),
+        }));
+        apply_local_models_action(state, LocalModelsAction::StartServer);
+        assert!(
+            state.local_models.get().unwrap().server_running,
+            "optimistic update"
+        );
+        assert_eq!(rx.try_recv(), Ok(LocalModelsMutation::StartServer));
+
+        // Select an engine → SetEngine mutation.
+        select_local_engine(state, "uzu".into());
+        assert_eq!(
+            rx.try_recv(),
+            Ok(LocalModelsMutation::SetEngine("uzu".into()))
+        );
+
+        set_local_models_sender(None); // reset the thread-local for other tests
     }
 
     #[test]
