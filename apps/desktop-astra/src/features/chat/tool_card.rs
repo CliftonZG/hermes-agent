@@ -23,6 +23,7 @@ fn is_expanded(id: &str) -> bool {
 }
 
 /// Expand a card by id, for the screenshot harness (and tests).
+#[cfg(test)]
 pub fn expand_for_screenshot(id: &str) {
     EXPANDED.with(|e| {
         e.borrow_mut().insert(id.to_owned());
