@@ -186,7 +186,7 @@ fn session_menu(session: &SessionSummary, width: f32, th: Theme, state: AppState
 #[must_use]
 pub fn panel(state: AppState, height: f32, th: Theme) -> impl View {
     let sessions = state.sessions.get();
-    let active = state.chat.get().session.clone();
+    let active = state.active_chat().session.clone();
     let inner = th.s.panel - 24.0;
     let header = HStack::new(8.0)
         .push(display("Chats", th.t.display_sm, th))

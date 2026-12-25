@@ -38,7 +38,7 @@ impl Live {
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for {what}: {:?}",
-                self.state.chat.get()
+                self.state.active_chat()
             );
             std::thread::sleep(Duration::from_millis(50));
             self.frame();
@@ -92,7 +92,7 @@ fn chats_with_a_real_backend_and_reopens_the_conversation() {
     let (mut live, process) = launch();
 
     live.until("the connection", |s| {
-        s.chat.get().connection == Connection::Up
+        s.active_chat().connection == Connection::Up
     });
     live.until("the model catalog", |s| !s.catalog.get().model.is_empty());
     live.until("local status", |s| s.local.get().is_some());
@@ -104,10 +104,10 @@ fn chats_with_a_real_backend_and_reopens_the_conversation() {
 
     live.type_and_enter("Say hello in five words.");
     live.until("a reply", |s| {
-        let chat = s.chat.get();
+        let chat = s.active_chat();
         !chat.busy && chat.messages.len() >= 2
     });
-    let reply = live.state.chat.get().messages[1].text().to_owned();
+    let reply = live.state.active_chat().messages[1].text().to_owned();
     println!("reply: {reply}");
     assert!(!reply.is_empty());
 
@@ -115,10 +115,10 @@ fn chats_with_a_real_backend_and_reopens_the_conversation() {
     let saved = live.state.sessions.get()[0].id.clone();
     live.state.new_chat();
     live.frame();
-    assert!(live.state.chat.get().messages.is_empty());
+    assert!(live.state.active_chat().messages.is_empty());
     live.state.open_session(saved);
-    live.until("history", |s| s.chat.get().messages.len() >= 2);
-    assert_eq!(live.state.chat.get().messages[1].text(), reply);
+    live.until("history", |s| s.active_chat().messages.len() >= 2);
+    assert_eq!(live.state.active_chat().messages[1].text(), reply);
     process.stop();
 
     // A second launch lists the saved conversation before anything is typed.
@@ -136,19 +136,19 @@ fn chats_with_a_real_backend_and_reopens_the_conversation() {
 fn a_dead_backend_is_relaunched() {
     let (mut live, process) = launch();
     live.until("the first connection", |s| {
-        s.chat.get().connection == Connection::Up
+        s.active_chat().connection == Connection::Up
     });
     live.until("local status", |s| s.local.get().is_some());
 
     process.kill_in_place();
     // The next reads fail, so a failure notice appears…
     live.until("a connection failure is surfaced", |s| {
-        matches!(s.chat.get().connection, Connection::Down(_))
+        matches!(s.active_chat().connection, Connection::Down(_))
             || s.notice.get().is_some_and(|n| !n.ok)
     });
     // …then the socket thread relaunches the backend and reconnects.
     live.until("the backend is back", |s| {
-        s.chat.get().connection == Connection::Up && s.local.get().is_some()
+        s.active_chat().connection == Connection::Up && s.local.get().is_some()
     });
     assert!(process.is_running(), "a fresh backend should be running");
     process.stop();
@@ -166,7 +166,7 @@ fn switches_to_uzu_from_the_pane_and_chats_through_it() {
     let model = std::env::var("UZU_MODEL").unwrap_or_else(|_| "trymirai/Qwen3.5-0.8B-M".into());
     let (mut live, process) = launch();
     live.until("the connection", |s| {
-        s.chat.get().connection == Connection::Up
+        s.active_chat().connection == Connection::Up
     });
     live.until("uzu installed", |s| {
         s.local.get().is_some_and(|l| {
@@ -202,10 +202,10 @@ fn switches_to_uzu_from_the_pane_and_chats_through_it() {
     live.state.new_chat();
     live.type_and_enter("Hello uzu");
     live.until("a reply", |s| {
-        let chat = s.chat.get();
+        let chat = s.active_chat();
         !chat.busy && chat.messages.len() >= 2
     });
-    let reply = live.state.chat.get().messages[1].text().to_owned();
+    let reply = live.state.active_chat().messages[1].text().to_owned();
     println!("reply: {reply}");
     assert!(!reply.is_empty());
     process.stop();

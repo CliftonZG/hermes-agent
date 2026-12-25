@@ -6,13 +6,14 @@ use std::sync::mpsc::{channel, Receiver};
 use astra::prelude::*;
 use astra::testing::{SceneSnapshot, TestScene};
 
-use crate::api::gateway::{Ask, Command, Event};
+use crate::api::gateway::{Ask, Command, Event, Routed};
 use crate::api::model::{
     EngineInfo, Job, LocalModelsStatus, ModelCatalog, Provider, SessionSummary,
 };
 use crate::api::rest::{Snapshot, Write};
 use crate::app::{connect_outbox, rail_status, root_view, AppState, Outbox};
 use crate::design::Mode;
+use crate::features::chat::Message;
 use crate::shell::nav::Destination;
 
 const SIZE: (f32, f32) = (1280.0, 820.0);
@@ -178,7 +179,7 @@ fn an_approval_card_sends_the_chosen_answer() {
             result
         })
     );
-    assert!(ui.state.chat.get().ask.is_none());
+    assert!(ui.state.active_chat().ask.is_none());
 }
 
 #[test]
@@ -327,7 +328,7 @@ fn a_message_to_a_stopped_local_model_starts_it_and_sends_once_it_is_up() {
         ui.commands.try_recv().is_err(),
         "held until the server runs"
     );
-    assert_eq!(ui.state.chat.get().activity, "Starting the local model…");
+    assert_eq!(ui.state.active_chat().activity, "Starting the local model…");
 
     ui.state.apply_snapshot(Snapshot {
         local: Some(local("llamacpp", true, false)),
@@ -583,7 +584,7 @@ fn reopening_the_same_chat_does_not_reload_it() {
         "re-opening the open chat must not reload it"
     );
     assert!(
-        !ui.state.chat.get().messages.is_empty(),
+        !ui.state.active_chat().messages.is_empty(),
         "its messages are kept"
     );
 }
@@ -656,7 +657,137 @@ fn deleting_the_open_chat_falls_back_to_a_new_chat() {
     ui.state.delete_session("s1".into());
     assert_eq!(ui.writes.try_recv(), Ok(Write::DeleteSession("s1".into())));
     assert_eq!(ui.commands.try_recv(), Ok(Command::NewChat));
-    assert!(ui.state.chat.get().session.is_none());
+    assert!(ui.state.active_chat().session.is_none());
+}
+
+// ── tabs ────────────────────────────────────────────────────────────────────────────────────
+
+/// A couple of saved conversations the tab tests can open.
+fn two_sessions(ui: &Ui) {
+    ui.state.sessions.set(Rc::new(vec![
+        session("s1", "First"),
+        session("s2", "Second"),
+    ]));
+}
+
+#[test]
+fn opening_two_sessions_yields_two_tabs_with_the_second_active() {
+    let ui = Ui::connected(Destination::Chat);
+    two_sessions(&ui);
+    // The first reuses the empty launch tab; the second opens a new tab and focuses it.
+    ui.state.open_session("s1".into());
+    ui.state.open_session("s2".into());
+    assert_eq!(ui.state.tabs.get().len(), 2);
+    assert_eq!(ui.state.active.get(), 1);
+    assert_eq!(ui.state.active_chat().session.as_deref(), Some("s2"));
+    assert_eq!(
+        ui.state.tabs.get()[0].session.as_deref(),
+        Some("s1"),
+        "the first conversation stays in its own tab"
+    );
+}
+
+#[test]
+fn opening_an_already_open_session_focuses_its_tab() {
+    let ui = Ui::connected(Destination::Chat);
+    two_sessions(&ui);
+    ui.state.open_session("s1".into());
+    ui.state.open_session("s2".into());
+    // Drain the two Open commands those issued.
+    let _ = ui.commands.try_recv();
+    let _ = ui.commands.try_recv();
+    // Re-opening the first focuses its existing tab: no duplicate, no reload.
+    ui.state.open_session("s1".into());
+    assert_eq!(ui.state.tabs.get().len(), 2, "no duplicate tab");
+    assert_eq!(ui.state.active.get(), 0, "focus moves to the first tab");
+    assert!(
+        ui.commands.try_recv().is_err(),
+        "focusing an open session sends no reload command"
+    );
+}
+
+#[test]
+fn new_chat_while_a_session_tab_is_open_adds_a_tab_and_keeps_the_old() {
+    let ui = Ui::connected(Destination::Chat);
+    two_sessions(&ui);
+    ui.state.open_session("s1".into());
+    let _ = ui.commands.try_recv();
+    ui.state.new_chat();
+    assert_eq!(ui.commands.try_recv(), Ok(Command::NewChat));
+    assert_eq!(ui.state.tabs.get().len(), 2);
+    assert_eq!(ui.state.active.get(), 1);
+    assert!(
+        ui.state.active_chat().session.is_none(),
+        "the new tab is an empty chat"
+    );
+    assert_eq!(
+        ui.state.tabs.get()[0].session.as_deref(),
+        Some("s1"),
+        "the opened conversation is kept"
+    );
+}
+
+#[test]
+fn deleting_a_session_tab_closes_it_and_selects_a_neighbour() {
+    let ui = Ui::connected(Destination::Chat);
+    two_sessions(&ui);
+    ui.state.open_session("s1".into());
+    ui.state.open_session("s2".into());
+    let _ = ui.commands.try_recv();
+    let _ = ui.commands.try_recv();
+    // s2 is the active (right-most) tab; deleting it selects the neighbour on the left (s1).
+    ui.state.delete_session("s2".into());
+    assert_eq!(ui.writes.try_recv(), Ok(Write::DeleteSession("s2".into())));
+    assert_eq!(ui.state.tabs.get().len(), 1);
+    assert_eq!(ui.state.active.get(), 0);
+    assert_eq!(ui.state.active_chat().session.as_deref(), Some("s1"));
+    assert!(
+        ui.commands.try_recv().is_err(),
+        "closing one of several tabs does not start a new chat"
+    );
+}
+
+#[test]
+fn deleting_the_last_tab_leaves_one_empty_new_chat() {
+    let ui = Ui::connected(Destination::Chat);
+    ui.state
+        .sessions
+        .set(Rc::new(vec![session("s1", "Only one")]));
+    ui.state.open_session("s1".into());
+    let _ = ui.commands.try_recv();
+    ui.state.delete_session("s1".into());
+    assert_eq!(ui.writes.try_recv(), Ok(Write::DeleteSession("s1".into())));
+    assert_eq!(ui.state.tabs.get().len(), 1, "exactly one tab remains");
+    assert_eq!(ui.state.active.get(), 0);
+    assert!(
+        ui.state.active_chat().session.is_none(),
+        "the remaining tab is an empty New chat"
+    );
+    assert_eq!(ui.commands.try_recv(), Ok(Command::NewChat));
+}
+
+#[test]
+fn a_delta_for_a_background_tab_updates_it_without_touching_the_active_tab() {
+    let ui = Ui::connected(Destination::Chat);
+    two_sessions(&ui);
+    ui.state.open_session("s1".into());
+    ui.state.open_session("s2".into());
+    let _ = ui.commands.try_recv();
+    let _ = ui.commands.try_recv();
+    // s1 is now the background tab; a tagged Delta for it must land on that tab only.
+    ui.state.apply_routed(Routed {
+        session: Some("s1".into()),
+        event: Event::Delta("in the background".into()),
+    });
+    assert_eq!(
+        ui.state.tabs.get()[0].messages.last().map(Message::text),
+        Some("in the background"),
+        "the background tab received the delta"
+    );
+    assert!(
+        ui.state.active_chat().messages.is_empty(),
+        "the active tab (s2) is untouched"
+    );
 }
 
 // ── first launch ────────────────────────────────────────────────────────────────────────────

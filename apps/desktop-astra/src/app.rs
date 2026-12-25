@@ -114,7 +114,10 @@ impl Appearance {
 pub struct AppState {
     pub destination: CxSignal<Destination>,
     pub appearance: CxSignal<Rc<Appearance>>,
-    pub chat: CxSignal<Rc<ChatState>>,
+    /// The open conversations, one per tab, in strip order. Always non-empty.
+    pub tabs: CxSignal<Rc<Vec<Rc<ChatState>>>>,
+    /// Index of the active tab in `tabs`. Kept in range by every mutator.
+    pub active: CxSignal<usize>,
     pub sessions: CxSignal<Rc<Vec<SessionSummary>>>,
     pub catalog: CxSignal<Rc<ModelCatalog>>,
     pub local: CxSignal<Option<Rc<LocalModelsStatus>>>,
@@ -144,7 +147,8 @@ impl AppState {
         Self {
             destination: signal(Destination::Chat),
             appearance: signal(Rc::new(appearance)),
-            chat: signal(Rc::new(ChatState::default())),
+            tabs: signal(Rc::new(vec![Rc::new(ChatState::default())])),
+            active: signal(0),
             sessions: signal(Rc::default()),
             catalog: signal(Rc::default()),
             local: signal(None),
@@ -199,15 +203,86 @@ impl AppState {
         self.update_prefs(|p| p.accent = name);
     }
 
+    /// The active tab's conversation. `active` is kept in range by the mutators, but clamp here too
+    /// so a stale index can never panic.
+    #[must_use]
+    pub fn active_chat(self) -> Rc<ChatState> {
+        let tabs = self.tabs.get();
+        let index = self.active.get().min(tabs.len().saturating_sub(1));
+        tabs[index].clone()
+    }
+
+    /// The active tab's index, clamped into range.
+    fn active_index(self) -> usize {
+        self.active
+            .get()
+            .min(self.tabs.get().len().saturating_sub(1))
+    }
+
+    /// Replace a tab's conversation with a changed copy, rebuilding the Vec with the new `Rc` at
+    /// `index`. Does not touch the scroll: callers that mutate the active tab should scroll
+    /// themselves (via `update_chat`), background tabs must not yank the active view.
+    fn set_tab(self, index: usize, chat: ChatState) {
+        let mut tabs: Vec<Rc<ChatState>> = (*self.tabs.get()).clone();
+        if index < tabs.len() {
+            tabs[index] = Rc::new(chat);
+            self.tabs.set(Rc::new(tabs));
+        }
+    }
+
+    /// Mutate the ACTIVE tab and follow the transcript to the bottom.
     fn update_chat(self, change: impl FnOnce(&mut ChatState)) {
-        let mut chat = (*self.chat.get()).clone();
+        let index = self.active_index();
+        let mut chat = (*self.active_chat()).clone();
         change(&mut chat);
-        self.chat.set(Rc::new(chat));
+        self.set_tab(index, chat);
         request_scroll_offset(TRANSCRIPT, 0.0, f32::MAX);
     }
 
+    /// Mutate a specific tab WITHOUT forcing a scroll. Used when routing events to a possibly
+    /// background tab, so a streaming reply on one tab never yanks the active tab's view.
+    fn update_tab(self, index: usize, change: impl FnOnce(&mut ChatState)) {
+        let tabs = self.tabs.get();
+        let Some(existing) = tabs.get(index) else {
+            return;
+        };
+        let mut chat = (**existing).clone();
+        change(&mut chat);
+        self.set_tab(index, chat);
+        // Only the active tab follows its transcript; a background update must not scroll.
+        if index == self.active_index() {
+            request_scroll_offset(TRANSCRIPT, 0.0, f32::MAX);
+        }
+    }
+
+    /// Apply a change to EVERY tab, rebuilding the Vec once. Used for connection-global events
+    /// (Connected/Disconnected/Setup/SetupFailed): connection state lives per-`ChatState` but is
+    /// really one shared connection, so every tab reflects it.
+    fn update_all_tabs(self, change: impl Fn(&mut ChatState)) {
+        let tabs: Vec<Rc<ChatState>> = self
+            .tabs
+            .get()
+            .iter()
+            .map(|tab| {
+                let mut chat = (**tab).clone();
+                change(&mut chat);
+                Rc::new(chat)
+            })
+            .collect();
+        self.tabs.set(Rc::new(tabs));
+    }
+
+    /// Index of the tab whose stored session id is `session`, if any.
+    fn tab_for_session(self, session: &str) -> Option<usize> {
+        self.tabs
+            .get()
+            .iter()
+            .position(|tab| tab.session.as_deref() == Some(session))
+    }
+
     pub fn retry_setup(self) {
-        self.update_chat(|chat| {
+        // Connection is global: reset it on every tab.
+        self.update_all_tabs(|chat| {
             chat.connection = Connection::Starting;
             chat.setup.clear();
         });
@@ -217,30 +292,55 @@ impl AppState {
     pub fn new_chat(self) {
         self.destination.set(Destination::Chat);
         self.close_session_menu();
-        self.update_chat(|chat| {
-            *chat = ChatState {
-                connection: chat.connection.clone(),
-                ..ChatState::default()
-            };
-        });
+        // Push a fresh empty tab carrying the current connection and focus it.
+        let connection = self.active_chat().connection.clone();
+        let mut tabs: Vec<Rc<ChatState>> = (*self.tabs.get()).clone();
+        tabs.push(Rc::new(ChatState {
+            connection,
+            ..ChatState::default()
+        }));
+        let index = tabs.len() - 1;
+        self.tabs.set(Rc::new(tabs));
+        self.active.set(index);
+        request_scroll_offset(TRANSCRIPT, 0.0, f32::MAX);
         command(Command::NewChat);
     }
 
     pub fn open_session(self, stored_id: String) {
         self.destination.set(Destination::Chat);
         self.close_session_menu();
-        // Clicking the chat that is already open is a no-op, not a reload.
-        if self.chat.get().session.as_deref() == Some(stored_id.as_str()) {
+        // A tab already holds this conversation: focus it, no reload, no duplicate.
+        if let Some(index) = self.tab_for_session(&stored_id) {
+            self.active.set(index);
             return;
         }
-        self.update_chat(|chat| {
+        let resume = |chat: &mut ChatState| {
             chat.session = Some(stored_id.clone());
             chat.messages.clear();
             chat.ask = None;
             chat.busy = false;
             chat.waiting_for_local = None;
             chat.activity = "Loading conversation…".into();
-        });
+        };
+        // Reuse the active tab when it is empty (no session, no messages); otherwise open a new
+        // tab so the current conversation is kept.
+        let active = self.active_chat();
+        if active.session.is_none() && active.messages.is_empty() {
+            self.update_chat(resume);
+        } else {
+            let connection = active.connection.clone();
+            let mut chat = ChatState {
+                connection,
+                ..ChatState::default()
+            };
+            resume(&mut chat);
+            let mut tabs: Vec<Rc<ChatState>> = (*self.tabs.get()).clone();
+            tabs.push(Rc::new(chat));
+            let index = tabs.len() - 1;
+            self.tabs.set(Rc::new(tabs));
+            self.active.set(index);
+            request_scroll_offset(TRANSCRIPT, 0.0, f32::MAX);
+        }
         command(Command::Open { stored_id });
     }
 
@@ -255,11 +355,33 @@ impl AppState {
         self.renaming.set(None);
     }
 
-    /// Delete a conversation. If it is the open one, fall back to a new chat.
+    /// Delete a conversation. If a tab holds it, close that tab and select a neighbour (the tab to
+    /// the left, else the right); deleting the last tab leaves one empty New chat tab.
     pub fn delete_session(self, id: String) {
         self.close_session_menu();
-        if self.chat.get().session.as_deref() == Some(id.as_str()) {
-            self.new_chat();
+        if let Some(index) = self.tab_for_session(&id) {
+            if self.tabs.get().len() == 1 {
+                // The only tab: replace it with an empty New chat, carrying the connection.
+                let connection = self.active_chat().connection.clone();
+                self.tabs.set(Rc::new(vec![Rc::new(ChatState {
+                    connection,
+                    ..ChatState::default()
+                })]));
+                self.active.set(0);
+                command(Command::NewChat);
+            } else {
+                let mut tabs: Vec<Rc<ChatState>> = (*self.tabs.get()).clone();
+                tabs.remove(index);
+                // Prefer the neighbour to the left, else the one that shifted into this slot.
+                let active = self.active_index();
+                let next = if active > index || active == tabs.len() {
+                    active - 1
+                } else {
+                    active
+                };
+                self.tabs.set(Rc::new(tabs));
+                self.active.set(next.min(self.tabs.get().len() - 1));
+            }
         }
         // Drop it from the list at once; the next refresh reconciles.
         let remaining: Vec<_> = self
@@ -381,14 +503,14 @@ impl AppState {
             }
         } else {
             command(Command::Submit {
-                session: self.chat.get().session.clone(),
+                session: self.active_chat().session.clone(),
                 text,
             });
         }
     }
 
     pub fn stop_reply(self) {
-        if self.chat.get().waiting_for_local.is_some() {
+        if self.active_chat().waiting_for_local.is_some() {
             self.update_chat(|chat| {
                 chat.waiting_for_local = None;
                 chat.busy = false;
@@ -397,7 +519,7 @@ impl AppState {
             return;
         }
         command(Command::Interrupt {
-            session: self.chat.get().session.clone(),
+            session: self.active_chat().session.clone(),
         });
     }
 
@@ -418,26 +540,44 @@ impl AppState {
         self.destination.set(here);
     }
 
-    /// Apply a routed event from the gateway. FEAT-002 will route `routed.session` to its own tab;
-    /// for now there is a single open chat, so a session-scoped event is applied to it only when it
-    /// is the open one, and connection-global events (`session == None`) always apply.
+    /// Apply a routed event from the gateway. A session-tagged event lands on the tab holding that
+    /// stored id (via `update_tab`, so a background tab does not yank the active scroll); a
+    /// connection-global event (`session == None`) applies to every tab.
     pub fn apply_routed(self, routed: Routed) {
         let Routed { session, event } = routed;
-        if let Some(session) = &session {
-            if self.chat.get().session.as_deref() != Some(session.as_str()) {
-                return;
+        match session {
+            Some(session) => {
+                if let Some(index) = self.tab_for_session(&session) {
+                    self.update_tab(index, |chat| chat.apply(event));
+                }
+                // An event for a session no tab holds is dropped.
             }
+            None => self.apply_global(event),
         }
-        self.apply_event(event);
     }
 
+    /// Apply an event directly to the active tab. Used by tests and screenshots that drive a single
+    /// open chat; connection-global events fan out to all tabs so rail/setup stay consistent.
+    #[cfg(test)]
     pub fn apply_event(self, event: Event) {
-        if let Event::Opened { stored_id, .. } = &event {
-            if self.chat.get().session.as_deref() != Some(stored_id) {
-                return;
+        match &event {
+            // Connection-global events touch every tab.
+            Event::Setup(_) | Event::SetupFailed(_) | Event::Connected | Event::Disconnected(_) => {
+                self.apply_global(event)
             }
+            // An Opened lands on the tab resuming that stored id, if any; otherwise it is ignored.
+            Event::Opened { stored_id, .. } => {
+                if let Some(index) = self.tab_for_session(stored_id) {
+                    self.update_tab(index, |chat| chat.apply(event));
+                }
+            }
+            _ => self.update_chat(|chat| chat.apply(event)),
         }
-        self.update_chat(|chat| chat.apply(event));
+    }
+
+    /// Apply a connection-global event to every tab (connection state is shared across tabs).
+    fn apply_global(self, event: Event) {
+        self.update_all_tabs(|chat| chat.apply(event.clone()));
     }
 
     pub fn apply_snapshot(self, snapshot: Snapshot) {
@@ -465,9 +605,18 @@ impl AppState {
             let enabled = local.enabled;
             self.local.set(Some(Rc::new(local)));
             if running {
-                if let Some(text) = self.chat.get().waiting_for_local.clone() {
-                    let session = self.chat.get().session.clone();
-                    self.update_chat(|chat| {
+                // Whichever tab queued a message while the local server started gets it sent now.
+                // Scan all tabs so a message queued on a background tab still goes out.
+                let waiting: Option<usize> = self
+                    .tabs
+                    .get()
+                    .iter()
+                    .position(|tab| tab.waiting_for_local.is_some());
+                if let Some(index) = waiting {
+                    let tab = self.tabs.get()[index].clone();
+                    let text = tab.waiting_for_local.clone().unwrap_or_default();
+                    let session = tab.session.clone();
+                    self.update_tab(index, |chat| {
                         chat.waiting_for_local = None;
                         chat.activity = "Sending…".into();
                     });
@@ -500,7 +649,7 @@ impl Prefs {
 /// The status line at the foot of the rail: backend first, then the local runtime.
 #[must_use]
 pub fn rail_status(state: AppState) -> Status {
-    let chat = state.chat.get();
+    let chat = state.active_chat();
     match &chat.connection {
         Connection::Starting => {
             return Status {
@@ -539,7 +688,7 @@ pub fn rail_status(state: AppState) -> Status {
 #[must_use]
 pub fn root_view(state: AppState, size: (f32, f32)) -> impl View {
     let th = state.theme();
-    let chat = state.chat.get();
+    let chat = state.active_chat();
     // First launch: until the backend is up, the setup screen is the whole window.
     let setting_up = matches!(chat.connection, Connection::SetupFailed(_))
         || (chat.connection == Connection::Starting && !chat.setup.is_empty());

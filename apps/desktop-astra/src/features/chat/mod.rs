@@ -80,7 +80,7 @@ fn title(chat: &ChatState, sessions: &[crate::api::model::SessionSummary]) -> St
 
 /// The model chip in the stage header: what new turns use. Clicking it opens the picker.
 fn model_chip(state: AppState, th: Theme) -> impl View {
-    let chat = state.chat.get();
+    let chat = state.active_chat();
     let model = state.catalog.get().model.clone();
     let local = state.local.get();
     let (tone, label) = match &chat.connection {
@@ -121,7 +121,7 @@ fn model_chip(state: AppState, th: Theme) -> impl View {
 #[must_use]
 pub fn stage(state: AppState, frame: (f32, f32), th: Theme) -> impl View {
     let (width, height) = frame;
-    let chat = state.chat.get();
+    let chat = state.active_chat();
     let sessions = state.sessions.get();
     let column = column_width(width, th);
 

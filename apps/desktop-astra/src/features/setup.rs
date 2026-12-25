@@ -10,7 +10,7 @@ use crate::ui::{banner, btn, display, rgba, Tone, Variant};
 
 #[must_use]
 pub fn view(state: AppState, size: (f32, f32), th: Theme) -> impl View {
-    let chat = state.chat.get();
+    let chat = state.active_chat();
     let width = 560.0_f32.min(size.0 - 64.0);
     let mut column = VStack::new(16.0)
         .push(display("Setting up Hermes", th.t.display_xl, th))
