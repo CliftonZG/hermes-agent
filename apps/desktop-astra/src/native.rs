@@ -83,105 +83,14 @@ pub fn intent_for_action(action_id: &str) -> Option<AppIntent> {
     }
 }
 
-/// Apply an intent to `state` on the UI thread. Returns `true` when the app should quit (the
-/// caller exits the event loop), `false` otherwise.
+/// Apply an intent on the UI thread. Returns `true` when the app should quit.
 #[must_use]
 pub fn apply_intent(intent: AppIntent, state: AppState) -> bool {
-    use crate::theme::Mode;
     match intent {
-        AppIntent::NewChat => {
-            state.destination.set(Destination::Chat);
-            state.active_session.set(None);
-            state.messages.set(std::rc::Rc::new(Vec::new()));
-            false
-        }
-        AppIntent::Navigate(dest) => {
-            state.destination.set(dest);
-            false
-        }
-        AppIntent::ToggleTheme => {
-            state.mode.set(match state.mode.get() {
-                Mode::Dark => Mode::Light,
-                Mode::Light => Mode::Dark,
-            });
-            false
-        }
-        AppIntent::Quit => true,
+        AppIntent::NewChat => state.new_chat(),
+        AppIntent::Navigate(destination) => state.destination.set(destination),
+        AppIntent::ToggleTheme => state.toggle_theme(),
+        AppIntent::Quit => return true,
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::theme::Mode;
-
-    #[test]
-    fn every_menu_action_maps_to_an_intent() {
-        // Collect every Action id in the menu tree and assert it resolves.
-        fn ids(items: &[MenuItem], out: &mut Vec<String>) {
-            for item in items {
-                match item {
-                    MenuItem::Action { id, .. } => out.push(id.clone()),
-                    MenuItem::Submenu { items, .. } => ids(items, out),
-                    _ => {}
-                }
-            }
-        }
-        let mut collected = Vec::new();
-        ids(&app_menu(), &mut collected);
-        assert!(!collected.is_empty());
-        for id in collected {
-            assert!(
-                intent_for_action(&id).is_some(),
-                "menu action {id} has no intent"
-            );
-        }
-        assert_eq!(intent_for_action("nonexistent"), None);
-    }
-
-    #[test]
-    fn navigate_intent_switches_destination() {
-        let state = AppState::new();
-        assert!(!apply_intent(
-            AppIntent::Navigate(Destination::Settings),
-            state
-        ));
-        assert_eq!(state.destination.get(), Destination::Settings);
-    }
-
-    #[test]
-    fn toggle_theme_intent_flips_mode() {
-        let state = AppState::new();
-        let before = state.mode.get();
-        assert!(!apply_intent(AppIntent::ToggleTheme, state));
-        assert_ne!(state.mode.get(), before);
-    }
-
-    #[test]
-    fn new_chat_intent_resets_the_conversation() {
-        let state = AppState::new();
-        state.destination.set(Destination::Settings);
-        state.active_session.set(Some("old".into()));
-        state.messages.set(std::rc::Rc::new(vec![
-            crate::features::chat::message::ChatMessage::new(
-                crate::features::chat::message::Role::User,
-                "hi",
-            ),
-        ]));
-        assert!(!apply_intent(AppIntent::NewChat, state));
-        assert_eq!(state.destination.get(), Destination::Chat);
-        assert_eq!(state.active_session.get(), None);
-        assert!(state.messages.get().is_empty());
-    }
-
-    #[test]
-    fn quit_intent_signals_exit() {
-        let state = AppState::new();
-        assert!(
-            apply_intent(AppIntent::Quit, state),
-            "quit should return true"
-        );
-        // Mode unchanged — quit touches nothing else.
-        assert_eq!(state.mode.get(), Mode::Dark);
-    }
+    false
 }

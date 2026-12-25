@@ -33,6 +33,7 @@ from hermes_cli.config_backend import CONFIG_MUTATION_LOCK
 from hermes_cli.web_routers._common import (
     _config_profile_scope, config_scoped_to_thread, config_write_allowed_or_409,
 )
+from hermes_cli.local_runtime.engines.registry import get_engine_strategy, list_engines, resolve_engine_name
 from hermes_cli.local_runtime import (
     binaries, bootstrap, catalog, context_policy, estimator, growth, hardware, hf_browse,
     load_progress, presets, sideload, supervisor,
@@ -89,6 +90,10 @@ class QuickstartBody(BaseModel):
 
 class ServerActionBody(BaseModel):
     action: str                 # "stop" | "start"
+
+
+class EngineBody(BaseModel):
+    engine: str                 # a registered engine name or alias
 
 
 class ModelEjectBody(BaseModel):
@@ -615,6 +620,16 @@ def _local_models_status():
         "models": [row for gguf in bootstrap.staged_models() if (row := _staged_row(gguf)) is not None]
         if mdir.exists() else [],
         "models_dir": str(mdir),
+        **_engine_fields(section),
+    }
+
+
+def _engine_fields(section: dict) -> dict[str, Any]:
+    """The configured inference engine and every registered one."""
+    configured = str(section.get("engine") or "auto")
+    return {
+        "engine": resolve_engine_name(configured) or get_engine_strategy().spec.name,
+        "available_engines": [{"name": s.spec.name, "label": s.spec.name} for s in list_engines()],
     }
 
 
@@ -1069,6 +1084,24 @@ async def local_models_server(body: ServerActionBody, profile: Optional[str] = N
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"ok": True, "action": action}
+
+
+@router.post("/api/local-models/engine")
+async def local_models_engine(body: EngineBody, profile: Optional[str] = None):
+    """Choose which inference engine the managed runtime launches. Applies at the next server start."""
+    name = resolve_engine_name(body.engine)
+    if name is None:
+        raise HTTPException(status_code=400, detail=f"unknown engine {body.engine!r}")
+
+    def save() -> None:
+        with CONFIG_MUTATION_LOCK:
+            config_write_allowed_or_409("save the inference engine")
+            config = config_mod.load_config()
+            config.setdefault("local_runtime", {})["engine"] = name
+            config_mod.save_config(config)
+
+    await config_scoped_to_thread(profile, save)
+    return {"ok": True, "engine": name}
 
 
 # ── eject / activate ─────────────────────────────────────────

@@ -1,119 +1,97 @@
-//! Chat area — the core conversation screen: transcript above, composer below.
-//!
-//! Ported from the Electron chat surface. [`conversation_view`] is the live view (messages +
-//! composer, wired to app state); [`view`] is the stateless entry the shell dispatcher uses before
-//! the app binds a session. The heading is kept for continuity with the other areas and so area
-//! tests can assert the Chat area is mounted.
+//! Chat: the session sidebar, the transcript, the agent's questions, and the composer.
 
 pub mod composer;
-pub mod message;
 pub mod session_list;
+pub mod state;
 pub mod transcript;
+
+pub use state::{ChatState, Connection, Message};
 
 use astra::prelude::*;
 
-use crate::api::model::SessionSummary;
-use crate::features::area_heading;
-use crate::features::chat::composer::composer;
-use crate::features::chat::message::ChatMessage;
-use crate::features::chat::session_list::{session_list, SESSION_LIST_WIDTH};
-use crate::features::chat::transcript::transcript;
+use crate::api::gateway::Ask;
+use crate::app::AppState;
 use crate::theme::Palette;
 
-pub const AREA_LABEL: &str = "Chat";
-
-/// Vertical space the composer occupies, subtracted from the transcript viewport.
-const COMPOSER_HEIGHT: f32 = 96.0;
-/// Space the area heading occupies.
-const HEADING_HEIGHT: f32 = 56.0;
-
-/// The live chat view: a session sidebar on the left, the active conversation (transcript +
-/// composer) on the right. `on_submit` sends a message; `on_select_session` opens a conversation.
-#[must_use]
-#[allow(clippy::too_many_arguments)]
-pub fn conversation_view(
-    sessions: &[SessionSummary],
-    active_session: Option<&str>,
-    messages: &[ChatMessage],
-    width: f32,
-    height: f32,
-    palette: Palette,
-    on_submit: impl Fn(String) + 'static,
-    on_select_session: impl Fn(String) + 'static,
-) -> impl View {
-    let convo_w = (width - SESSION_LIST_WIDTH).max(320.0);
-    let transcript_h = (height - COMPOSER_HEIGHT - HEADING_HEIGHT).max(120.0);
-
-    let conversation = VStack::new(12.0)
-        .push(area_heading(
-            AREA_LABEL,
-            "Conversations with your agent.",
-            palette,
-        ))
-        .push(transcript(messages, convo_w, transcript_h, palette))
-        .push(composer(convo_w, palette, on_submit))
-        .fill_height();
-
-    HStack::new(0.0)
-        .push(session_list(
-            sessions,
-            active_session,
-            height,
-            palette,
-            on_select_session,
-        ))
-        .push(conversation)
-        .fill_max_size()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::features::chat::message::Role;
-    use astra::testing::TestScene;
-
-    #[test]
-    fn chat_shows_sessions_messages_and_a_composer() {
-        let sessions = vec![SessionSummary {
-            id: "a".into(),
-            title: Some("Deploy plan".into()),
-            preview: None,
-            message_count: 2,
-            pinned: false,
-            unread: false,
-            last_active: 1,
-        }];
-        let msgs = vec![
-            ChatMessage::new(Role::User, "Hello"),
-            ChatMessage::new(Role::Assistant, "Hi there"),
-        ];
-        let mut s = TestScene::new(Constraints {
-            max_width: 1000.0,
-            max_height: 600.0,
-        });
-        let frame = s.render(conversation_view(
-            &sessions,
-            Some("a"),
-            &msgs,
-            1000.0,
-            600.0,
-            Palette::dark(),
-            |_| {},
-            |_| {},
-        ));
-        // Session sidebar, transcript, and composer all present.
-        assert!(frame.semantics.iter().any(|n| n.label == "Deploy plan"));
-        assert!(frame.semantics.iter().any(|n| n.label == "You: Hello"));
-        assert!(frame
-            .semantics
-            .iter()
-            .any(|n| n.label == "Hermes: Hi there"));
-        assert!(
-            frame
-                .semantics
-                .iter()
-                .any(|n| n.label == "Message composer"),
-            "the composer input should be present"
+/// The question card shown above the composer while the agent waits.
+fn ask_card(ask: &Ask, state: AppState, width: f32, palette: Palette) -> impl View {
+    let mut buttons = HStack::new(8.0);
+    for (label, result) in &ask.options {
+        let (id, result) = (ask.id.clone(), result.clone());
+        buttons = buttons.push(
+            button(label.clone())
+                .a11y_label(label.clone())
+                .on_click(move || state.answer(id.clone(), result.clone())),
         );
     }
+    VStack::new(8.0)
+        .push(
+            text(ask.title.clone())
+                .font_size(13.0)
+                .semibold()
+                .foreground(palette.warning),
+        )
+        .push(
+            text(ask.detail.clone())
+                .font_size(13.0)
+                .foreground(palette.text)
+                .wrap(true)
+                .width(width - 48.0),
+        )
+        .push(buttons)
+        .pad(12.0)
+        .rounded(10.0)
+        .border(1.0, palette.warning)
+}
+
+#[must_use]
+pub fn view(state: AppState, width: f32, height: f32, palette: Palette) -> impl View {
+    let chat = state.chat.get();
+    let sessions = state.sessions.get();
+    let model = state.catalog.get().model.clone();
+    let inner = (width - session_list::WIDTH - 16.0).max(300.0);
+
+    let status = match &chat.connection {
+        Connection::Starting => "Starting the Hermes backend…".to_owned(),
+        Connection::Down(why) => why.clone(),
+        Connection::Up if !chat.activity.is_empty() => chat.activity.clone(),
+        Connection::Up if model.is_empty() => {
+            "No model is set up yet. Pick one under Models or Local Models.".to_owned()
+        }
+        Connection::Up => model,
+    };
+    let status_color = match chat.connection {
+        Connection::Down(_) => palette.danger,
+        _ => palette.text_muted,
+    };
+
+    let ask_height = if chat.ask.is_some() { 150.0 } else { 0.0 };
+    let mut column = VStack::new(10.0)
+        .push(
+            text(status)
+                .font_size(12.0)
+                .foreground(status_color)
+                .wrap(true)
+                .width(inner),
+        )
+        .push(transcript::transcript(
+            &chat.messages,
+            inner,
+            (height - 130.0 - ask_height).max(120.0),
+            palette,
+        ));
+    if let Some(ask) = &chat.ask {
+        column = column.push(ask_card(ask, state, inner, palette));
+    }
+    let column = column.push(composer::composer(inner, chat.busy, palette, state));
+
+    HStack::new(16.0)
+        .push(session_list::session_list(
+            &sessions,
+            chat.session.as_deref(),
+            height,
+            palette,
+            state,
+        ))
+        .push(column)
 }

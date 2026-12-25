@@ -1,0 +1,130 @@
+//! Drives the real UI against a real Hermes backend with a working model. Ignored by default:
+//! `HERMES_BIN=… cargo test -- --ignored --nocapture`
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use astra::events::{KeyMods, UiEvent};
+use astra::prelude::*;
+use astra::testing::TestScene;
+
+use crate::api::backend::BackendProcess;
+use crate::app::{connect_outbox, root_view, AppState, Outbox};
+use crate::features::chat::{composer, Connection};
+
+struct Live {
+    state: AppState,
+    scene: TestScene,
+    events: mpsc::Receiver<crate::api::gateway::Event>,
+    snapshots: mpsc::Receiver<crate::api::rest::Snapshot>,
+}
+
+impl Live {
+    fn frame(&mut self) {
+        while let Ok(event) = self.events.try_recv() {
+            self.state.apply_event(event);
+        }
+        while let Ok(snapshot) = self.snapshots.try_recv() {
+            self.state.apply_snapshot(snapshot);
+        }
+        let state = self.state;
+        self.scene
+            .render_with(move || root_view(state, (1180.0, 760.0)));
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(AppState) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(600);
+        while !done(self.state) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {:?}",
+                self.state.chat.get()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+            self.frame();
+        }
+    }
+
+    fn type_and_enter(&mut self, value: &str) {
+        self.frame();
+        assert!(self.scene.focus_field(composer::FIELD));
+        for c in value.chars() {
+            let key = c.to_string();
+            self.scene.dispatch(UiEvent::KeyDown {
+                key,
+                mods: KeyMods::default(),
+            });
+        }
+        self.scene.dispatch(UiEvent::KeyDown {
+            key: "Enter".into(),
+            mods: KeyMods::default(),
+        });
+        self.frame();
+    }
+}
+
+fn launch() -> (Live, BackendProcess) {
+    let process = BackendProcess::default();
+    let (commands, command_rx) = mpsc::channel();
+    let (writes, write_rx) = mpsc::channel();
+    let (event_tx, events) = mpsc::channel();
+    let (snapshot_tx, snapshots) = mpsc::channel();
+    let (endpoint_tx, endpoint_rx) = mpsc::channel();
+    connect_outbox(Outbox { commands, writes });
+    crate::api::socket::spawn(process.clone(), command_rx, event_tx, endpoint_tx, || {});
+    crate::api::rest::spawn(endpoint_rx, write_rx, snapshot_tx, || {});
+    let scene = TestScene::new(Constraints {
+        max_width: 1180.0,
+        max_height: 760.0,
+    });
+    let live = Live {
+        state: AppState::new(),
+        scene,
+        events,
+        snapshots,
+    };
+    (live, process)
+}
+
+#[test]
+#[ignore = "needs a real backend and model"]
+fn chats_with_a_real_backend_and_reopens_the_conversation() {
+    let (mut live, process) = launch();
+
+    live.until("the connection", |s| {
+        s.chat.get().connection == Connection::Up
+    });
+    live.until("the model catalog", |s| !s.catalog.get().model.is_empty());
+    live.until("local status", |s| s.local.get().is_some());
+    println!("model: {}", live.state.catalog.get().model);
+    println!(
+        "engines: {:?}",
+        live.state.local.get().map(|l| l.available_engines.clone())
+    );
+
+    live.type_and_enter("Say hello in five words.");
+    live.until("a reply", |s| {
+        let chat = s.chat.get();
+        !chat.busy && chat.messages.len() >= 2
+    });
+    let reply = live.state.chat.get().messages[1].text.clone();
+    println!("reply: {reply}");
+    assert!(!reply.is_empty());
+
+    live.until("the saved session", |s| !s.sessions.get().is_empty());
+    let saved = live.state.sessions.get()[0].id.clone();
+    live.state.new_chat();
+    live.frame();
+    assert!(live.state.chat.get().messages.is_empty());
+    live.state.open_session(saved);
+    live.until("history", |s| s.chat.get().messages.len() >= 2);
+    assert_eq!(live.state.chat.get().messages[1].text, reply);
+    process.stop();
+
+    // A second launch lists the saved conversation before anything is typed.
+    let (mut again, process) = launch();
+    again.until("saved sessions after relaunch", |s| {
+        !s.sessions.get().is_empty()
+    });
+    process.stop();
+}

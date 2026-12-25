@@ -1,0 +1,99 @@
+//! The thread that starts the backend and owns the gateway WebSocket.
+
+use std::io::ErrorKind;
+use std::net::TcpStream;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::time::Duration;
+
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+
+use crate::api::backend::{connect_or_launch, BackendProcess, Endpoint};
+use crate::api::gateway::{Command, Event, Protocol};
+
+type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+
+/// Start the backend, then keep a gateway socket open (reconnecting), until `commands` closes.
+/// `endpoint` receives the address once, for the REST thread. `wake` repaints the window.
+pub fn spawn(
+    process: BackendProcess,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+    endpoint: Sender<Endpoint>,
+    wake: fn(),
+) {
+    std::thread::spawn(move || {
+        let emit = |event| {
+            let _ = events.send(event);
+            wake();
+        };
+        let target = match connect_or_launch(&process) {
+            Ok(target) => target,
+            Err(message) => return emit(Event::Disconnected(message)),
+        };
+        let _ = endpoint.send(target.clone());
+        let mut protocol = Protocol::default();
+        loop {
+            match open(&target) {
+                Ok(mut socket) => {
+                    emit(Event::Connected);
+                    match pump(&mut socket, &mut protocol, &commands, &emit) {
+                        Ok(()) => return,
+                        Err(message) => emit(Event::Disconnected(message)),
+                    }
+                }
+                Err(message) => emit(Event::Disconnected(message)),
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+}
+
+fn open(target: &Endpoint) -> Result<Socket, String> {
+    let url = format!("ws://{}/api/ws?token={}", target.authority, target.token);
+    let (socket, _) = tungstenite::connect(&url)
+        .map_err(|e| format!("could not connect to {}: {e}", target.authority))?;
+    if let MaybeTlsStream::Plain(stream) = socket.get_ref() {
+        stream
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(socket)
+}
+
+/// `Ok` when the app is shutting down, `Err` when the connection dropped.
+fn pump(
+    socket: &mut Socket,
+    protocol: &mut Protocol,
+    commands: &Receiver<Command>,
+    emit: &dyn Fn(Event),
+) -> Result<(), String> {
+    let send = |socket: &mut Socket, frames: Vec<String>| {
+        frames
+            .into_iter()
+            .try_for_each(|f| socket.send(Message::text(f)))
+            .map_err(|e| e.to_string())
+    };
+    send(socket, protocol.on_connect())?;
+    loop {
+        loop {
+            match commands.try_recv() {
+                Ok(command) => send(socket, protocol.on_command(command))?,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                let (events, frames) = protocol.on_frame(&text);
+                events.into_iter().for_each(emit);
+                send(socket, frames)?;
+            }
+            Ok(Message::Close(_)) => return Err("the backend closed the connection".into()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}

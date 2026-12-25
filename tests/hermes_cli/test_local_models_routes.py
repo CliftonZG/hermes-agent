@@ -1214,3 +1214,11 @@ def test_download_failure_releases_resume_handle(client, monkeypatch):
     status = _poll_job(client, job_id)
     assert status["status"] == "error", status
     assert job_id not in lm._RUNNING
+
+
+def test_engine_is_reported_and_only_registered_engines_can_be_chosen(client):
+    status = client.get("/api/local-models/status").json()
+    assert status["engine"] == "llamacpp"
+    assert [e["name"] for e in status["available_engines"]] == ["llamacpp"]
+    assert client.post("/api/local-models/engine", json={"engine": "llama.cpp"}).json()["engine"] == "llamacpp"
+    assert client.post("/api/local-models/engine", json={"engine": "uzu"}).status_code == 400
