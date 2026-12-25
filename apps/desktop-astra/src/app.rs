@@ -69,30 +69,22 @@ impl Default for AppState {
     }
 }
 
-/// Populate `state`'s data signals from the backend via `client`. Best-effort per domain: a
-/// failed call leaves that signal unchanged (and is returned for logging) rather than failing the
-/// whole load, so one dead endpoint doesn't blank the UI. Returns the errors encountered.
-///
-/// Call once after the backend is reachable, and on a refresh tick. Synchronous by design — the
-/// `Transport` is blocking; a live app runs this off the UI thread and writes signals back on it.
-pub fn load_into<T: crate::api::client::Transport>(
-    client: &crate::api::client::ApiClient<T>,
-    state: AppState,
-) -> Vec<crate::api::client::ApiError> {
-    let mut errors = Vec::new();
-    match client.local_models_status() {
-        Ok(status) => state.local_models.set(Some(status)),
-        Err(e) => errors.push(e),
+/// How many sessions the sidebar requests per load.
+pub const SESSIONS_LIMIT: u32 = 50;
+
+/// Apply a fetched [`BackendSnapshot`] to `state`'s signals. MUST run on the UI (reactive) thread.
+/// Each present field replaces its signal; a `None` field (its fetch failed this tick) leaves the
+/// signal unchanged, so a transient backend hiccup never blanks the UI.
+pub fn apply_snapshot(snapshot: crate::api::refresh::BackendSnapshot, state: AppState) {
+    if let Some(status) = snapshot.local_models {
+        state.local_models.set(Some(status));
     }
-    match client.list_sessions(50) {
-        Ok(page) => state.sessions.set(std::rc::Rc::new(page.sessions)),
-        Err(e) => errors.push(e),
+    if let Some(sessions) = snapshot.sessions {
+        state.sessions.set(std::rc::Rc::new(sessions));
     }
-    match client.model_options() {
-        Ok(cat) => state.models.set(std::rc::Rc::new(cat.models)),
-        Err(e) => errors.push(e),
+    if let Some(models) = snapshot.models {
+        state.models.set(std::rc::Rc::new(models));
     }
-    errors
 }
 
 /// Build the root view for `state`. Pure in `state`: given the same signals it produces the same
@@ -389,8 +381,9 @@ mod tests {
     }
 
     #[test]
-    fn load_into_populates_signals_from_the_backend() {
+    fn fetch_then_apply_populates_signals_from_the_backend() {
         use crate::api::client::{ApiClient, FakeTransport};
+        use crate::api::refresh::fetch_snapshot;
 
         let transport = FakeTransport::new()
             .with_ok(
@@ -408,8 +401,13 @@ mod tests {
         let client = ApiClient::new(transport);
 
         let state = AppState::new();
-        let errors = load_into(&client, state);
-        assert!(errors.is_empty(), "all three fakes succeed: {errors:?}");
+        let snapshot = fetch_snapshot(&client, SESSIONS_LIMIT);
+        assert!(
+            snapshot.errors.is_empty(),
+            "all three fakes succeed: {:?}",
+            snapshot.errors
+        );
+        apply_snapshot(snapshot, state);
         assert_eq!(
             state.local_models.get().expect("status").readiness_label(),
             "Running"
@@ -420,8 +418,9 @@ mod tests {
     }
 
     #[test]
-    fn load_into_is_resilient_to_a_failing_endpoint() {
+    fn apply_snapshot_is_resilient_to_a_failing_endpoint() {
         use crate::api::client::{ApiClient, FakeTransport};
+        use crate::api::refresh::fetch_snapshot;
 
         // Sessions succeeds; the other two fail at the transport. The good one still lands.
         let transport = FakeTransport::new()
@@ -434,8 +433,9 @@ mod tests {
         let client = ApiClient::new(transport);
 
         let state = AppState::new();
-        let errors = load_into(&client, state);
-        assert_eq!(errors.len(), 2, "two endpoints failed");
+        let snapshot = fetch_snapshot(&client, SESSIONS_LIMIT);
+        assert_eq!(snapshot.errors.len(), 2, "two endpoints failed");
+        apply_snapshot(snapshot, state);
         assert_eq!(
             state.sessions.get().len(),
             1,

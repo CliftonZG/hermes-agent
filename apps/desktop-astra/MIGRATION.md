@@ -165,6 +165,11 @@ What a reviewer should know:
   local-models / sessions / models signals (best-effort per domain; a dead endpoint leaves its
   signal unchanged). `main` does a one-shot load when `HERMES_API` (`host:port`, plus optional
   `HERMES_API_KEY`) is set, else opens empty. 4 transport tests + 2 load tests.
-- [ ] Refresh tick / off-thread loads (the load is currently one-shot at startup)
+- [x] **Background refresh loop** — the reactive runtime is thread-local, so signals must be
+  written on the UI thread while blocking HTTP must not. `api::refresh` adds a `Poller` thread that
+  fetches `BackendSnapshot`s (plain `Send` data) every interval and sends them over a channel; the
+  `run_app` build closure drains the latest with `drain_latest` and applies it via
+  `app::apply_snapshot` (UI thread). Per-domain resilience preserved; the poller stops on drop.
+  `main` spawns it when `HERMES_API` is set (5s interval). 4 refresh tests + 2 app apply tests.
 - [ ] Real prompt/stream protocol (gateway WebSocket) for live assistant replies
 - [ ] Native host (window lifecycle, tray, deep links, updater)
