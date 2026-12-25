@@ -112,6 +112,8 @@ pub fn btn(label: &str, variant: Variant, th: Theme, on_click: impl Fn() + 'stat
             Some(th.c.stroke_control),
         ),
     };
+    // The button hugs its label (no fixed width), so the label is centered by construction;
+    // vertical centering now comes from the font's real metrics (astra-text).
     let b = HStack::new(0.0)
         .push(
             text(label.to_owned())

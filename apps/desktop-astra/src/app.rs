@@ -123,6 +123,9 @@ pub struct AppState {
     pub notice: CxSignal<Option<String>>,
     /// The local server was started once on launch for a local default model.
     warmed: CxSignal<bool>,
+    /// The engine the user just picked, shown as selected until a snapshot confirms it. Keeps the
+    /// pane responsive while the write round-trips (or while the backend is still starting).
+    pending_engine: CxSignal<Option<String>>,
 }
 
 impl AppState {
@@ -144,6 +147,7 @@ impl AppState {
             jobs: signal(Rc::default()),
             notice: signal(None),
             warmed: signal(false),
+            pending_engine: signal(None),
         }
     }
 
@@ -242,6 +246,24 @@ impl AppState {
         }
     }
 
+    /// Pick the local inference engine. Shows it selected at once (optimistically), writes the
+    /// choice, and — for a running server or an explicit start — restarts onto it.
+    pub fn select_engine(self, engine: String, model: Option<String>, start: bool) {
+        self.pending_engine.set(Some(engine.clone()));
+        // Reflect the pick in the current status now, so the radio moves on click instead of
+        // waiting for the write to round-trip (or for a backend that is still starting).
+        if let Some(local) = self.local.get() {
+            let mut local = (*local).clone();
+            local.engine = Some(engine.clone());
+            self.local.set(Some(Rc::new(local)));
+        }
+        write(Write::SetEngine {
+            engine,
+            model,
+            start,
+        });
+    }
+
     /// Start the local server on the configured engine.
     pub fn start_local(self) {
         let Some(local) = self.local.get() else {
@@ -338,7 +360,16 @@ impl AppState {
         if let Some(jobs) = snapshot.jobs {
             self.jobs.set(Rc::new(jobs));
         }
-        if let Some(local) = snapshot.local {
+        if let Some(mut local) = snapshot.local {
+            // Hold the user's just-picked engine until the backend reports it, so the radio does
+            // not flicker back while the write round-trips.
+            match self.pending_engine.get() {
+                Some(pending) if local.engine.as_deref() == Some(pending.as_str()) => {
+                    self.pending_engine.set(None);
+                }
+                Some(pending) => local.engine = Some(pending),
+                None => {}
+            }
             let running = local.server_running;
             let ready = Self::local_engine_ready(&local);
             let enabled = local.enabled;

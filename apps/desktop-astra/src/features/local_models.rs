@@ -40,15 +40,16 @@ fn chosen_model(engine: &EngineInfo) -> String {
         .unwrap_or_else(|| DEFAULT_UZU_MODEL.to_owned())
 }
 
-fn switch_request(engine: &EngineInfo, start: bool) -> Write {
-    Write::SetEngine {
-        engine: engine.name.clone(),
-        model: engine.single_model.then(|| chosen_model(engine)),
+/// Pick `engine` through app state (optimistic selection + the write).
+fn pick_engine(state: AppState, engine: &EngineInfo, start: bool) {
+    state.select_engine(
+        engine.name.clone(),
+        engine.single_model.then(|| chosen_model(engine)),
         start,
-    }
+    );
 }
 
-fn server_card(status: &LocalModelsStatus, width: f32, th: Theme) -> impl View {
+fn server_card(state: AppState, status: &LocalModelsStatus, width: f32, th: Theme) -> impl View {
     let selected = status.selected_engine();
     let single_model = selected.is_some_and(|e| e.single_model);
     let (tone, line) = if status.server_running {
@@ -70,7 +71,7 @@ fn server_card(status: &LocalModelsStatus, width: f32, th: Theme) -> impl View {
     } else if single_model {
         selected.filter(|e| e.installed).cloned().map(|engine| {
             node(btn("Start server", Variant::Primary, th, move || {
-                write(switch_request(&engine, true));
+                pick_engine(state, &engine, true);
             }))
         })
     } else if status.runtime_installed {
@@ -126,7 +127,13 @@ fn server_card(status: &LocalModelsStatus, width: f32, th: Theme) -> impl View {
     card(rows, width, th)
 }
 
-fn engine_row(engine: &EngineInfo, status: &LocalModelsStatus, width: f32, th: Theme) -> impl View {
+fn engine_row(
+    state: AppState,
+    engine: &EngineInfo,
+    status: &LocalModelsStatus,
+    width: f32,
+    th: Theme,
+) -> impl View {
     let selected = status.engine.as_deref() == Some(engine.name.as_str());
     let name = engine.display_name().to_owned();
     let (label, tone) = if engine.installed {
@@ -196,7 +203,8 @@ fn engine_row(engine: &EngineInfo, status: &LocalModelsStatus, width: f32, th: T
     } else {
         node(box_view().size(1.0, 1.0))
     };
-    let request = switch_request(engine, status.server_running);
+    let engine = engine.clone();
+    let running = status.server_running;
     HStack::new(14.0)
         .push(radio)
         .push(detail)
@@ -205,14 +213,14 @@ fn engine_row(engine: &EngineInfo, status: &LocalModelsStatus, width: f32, th: T
         .align_items(CrossAlign::Center)
         .width(width - 32.0)
         .pad_xy(0.0, 14.0)
-        .hover_background(rgba(th.c.row_hover.alpha(0.0)))
+        .hover_background(rgba(th.c.row_hover))
         .selected(selected)
         .role(SemanticsRoleTag::ListItem)
         .a11y_label(name)
-        .on_click(move || write(request.clone()))
+        .on_click(move || pick_engine(state, &engine, running))
 }
 
-fn model_picker(engine: &EngineInfo, width: f32, th: Theme) -> impl View {
+fn model_picker(state: AppState, engine: &EngineInfo, width: f32, th: Theme) -> impl View {
     let placeholder = engine
         .model
         .clone()
@@ -242,10 +250,10 @@ fn model_picker(engine: &EngineInfo, width: f32, th: Theme) -> impl View {
                         width - 210.0,
                         th,
                     )
-                    .on_text_submit(move |_| write(switch_request(&submit, true))),
+                    .on_text_submit(move |_| pick_engine(state, &submit, true)),
                 )
                 .push(btn(&label, Variant::Primary, th, move || {
-                    write(switch_request(&start, true));
+                    pick_engine(state, &start, true);
                 }))
                 .align_items(CrossAlign::Center),
         )
@@ -253,13 +261,13 @@ fn model_picker(engine: &EngineInfo, width: f32, th: Theme) -> impl View {
         .pad_xy(0.0, 14.0)
 }
 
-fn engine_card(status: &LocalModelsStatus, width: f32, th: Theme) -> impl View {
+fn engine_card(state: AppState, status: &LocalModelsStatus, width: f32, th: Theme) -> impl View {
     let mut rows = VStack::new(0.0);
     for (index, engine) in status.available_engines.iter().enumerate() {
         if index > 0 {
             rows = rows.push(hairline(width - 32.0, th));
         }
-        rows = rows.push(engine_row(engine, status, width, th));
+        rows = rows.push(engine_row(state, engine, status, width, th));
     }
     if let Some(engine) = status
         .selected_engine()
@@ -267,7 +275,7 @@ fn engine_card(status: &LocalModelsStatus, width: f32, th: Theme) -> impl View {
     {
         rows = rows
             .push(hairline(width - 32.0, th))
-            .push(model_picker(engine, width, th));
+            .push(model_picker(state, engine, width, th));
     }
     card(rows, width, th)
 }
@@ -417,7 +425,7 @@ pub fn view(state: AppState, frame: (f32, f32), th: Theme) -> impl View {
                 th,
             ));
         }
-        page = page.push(server_card(&status, column, th));
+        page = page.push(server_card(state, &status, column, th));
         // Running jobs, plus the last few failures so an error stays readable.
         let all = state.jobs.get();
         let mut jobs: Vec<Job> = all.iter().filter(|j| j.is_active()).cloned().collect();
@@ -433,7 +441,7 @@ pub fn view(state: AppState, frame: (f32, f32), th: Theme) -> impl View {
         }
         page = page.push(section(
             "Inference engine",
-            engine_card(&status, column, th),
+            engine_card(state, &status, column, th),
             th,
         ));
         if !status.selected_engine().is_some_and(|e| e.single_model) {

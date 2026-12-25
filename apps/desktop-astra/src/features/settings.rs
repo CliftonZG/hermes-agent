@@ -115,29 +115,24 @@ pub fn view(state: AppState, frame: (f32, f32), th: Theme) -> impl View {
         if selected {
             title = title.push(badge("In use", Tone::Brand, th));
         }
-        // Each system previews its own brand, canvas and stage.
+        // One preview chip showing the system's canvas, stage and brand as stripes, so it reads as
+        // a theme swatch rather than three checkboxes.
         let preview = system.theme(state.mode(), "");
-        let swatches = HStack::new(4.0)
+        // A single rounded chip: the system's stage with its brand as an inset dot. Reads as a
+        // color swatch, not a checkbox.
+        let swatch = HStack::new(0.0)
             .push(
                 box_view()
                     .size(16.0, 16.0)
-                    .rounded(th.r.chip + 2.0)
-                    .background(rgba(preview.c.canvas))
-                    .border(1.0, rgba(th.c.hairline)),
-            )
-            .push(
-                box_view()
-                    .size(16.0, 16.0)
-                    .rounded(th.r.chip + 2.0)
-                    .background(rgba(preview.c.stage))
-                    .border(1.0, rgba(th.c.hairline)),
-            )
-            .push(
-                box_view()
-                    .size(16.0, 16.0)
-                    .rounded(th.r.chip + 2.0)
+                    .rounded(th.r.round)
                     .background(rgba(preview.c.brand)),
-            );
+            )
+            .align_items(CrossAlign::Center)
+            .justify_content(MainJustify::Center)
+            .size(56.0, 28.0)
+            .rounded(th.r.chip + 3.0)
+            .background(rgba(preview.c.stage))
+            .border(1.0, rgba(th.c.hairline));
         systems = systems.push(
             HStack::new(12.0)
                 .push(
@@ -152,10 +147,17 @@ pub fn view(state: AppState, frame: (f32, f32), th: Theme) -> impl View {
                         ),
                 )
                 .push(spacer())
-                .push(swatches)
+                .push(swatch)
                 .align_items(CrossAlign::Center)
                 .width(column - 32.0)
-                .pad_xy(0.0, 14.0)
+                .pad_xy(12.0, 14.0)
+                .rounded(th.r.surface)
+                .background(rgba(if selected {
+                    th.c.row_selected
+                } else {
+                    th.c.row_hover.alpha(0.0)
+                }))
+                .hover_background(rgba(th.c.row_hover))
                 .selected(selected)
                 .role(SemanticsRoleTag::ListItem)
                 .a11y_label(system.label.clone())

@@ -75,6 +75,12 @@ impl Ui {
             .iter()
             .any(|n| n.label.contains(needle))
     }
+
+    fn shows_selected(&mut self, label: &str) -> bool {
+        self.frame()
+            .get_by_label(label)
+            .is_some_and(|n| n.state.selected == Some(true))
+    }
 }
 
 fn engines(uzu_installed: bool) -> Vec<EngineInfo> {
@@ -299,6 +305,25 @@ fn choosing_uzu_sends_its_model_and_restarts_a_running_server() {
             start: true
         })
     );
+    // Shown as selected at once, before any snapshot confirms it, and it holds across a stale
+    // snapshot that still reports the old engine (the write is still round-tripping / backend down).
+    assert!(
+        ui.shows_selected("mirai uzu"),
+        "uzu should read selected immediately"
+    );
+    ui.state.apply_snapshot(Snapshot {
+        local: Some(local("llamacpp", true, true)),
+        ..Snapshot::default()
+    });
+    assert!(
+        ui.shows_selected("mirai uzu"),
+        "selection holds until the backend confirms"
+    );
+    ui.state.apply_snapshot(Snapshot {
+        local: Some(local("uzu", true, true)),
+        ..Snapshot::default()
+    });
+    assert!(ui.shows_selected("mirai uzu"));
 }
 
 #[test]
