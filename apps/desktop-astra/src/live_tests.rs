@@ -107,7 +107,7 @@ fn chats_with_a_real_backend_and_reopens_the_conversation() {
         let chat = s.chat.get();
         !chat.busy && chat.messages.len() >= 2
     });
-    let reply = live.state.chat.get().messages[1].text.clone();
+    let reply = live.state.chat.get().messages[1].text().to_owned();
     println!("reply: {reply}");
     assert!(!reply.is_empty());
 
@@ -118,7 +118,7 @@ fn chats_with_a_real_backend_and_reopens_the_conversation() {
     assert!(live.state.chat.get().messages.is_empty());
     live.state.open_session(saved);
     live.until("history", |s| s.chat.get().messages.len() >= 2);
-    assert_eq!(live.state.chat.get().messages[1].text, reply);
+    assert_eq!(live.state.chat.get().messages[1].text(), reply);
     process.stop();
 
     // A second launch lists the saved conversation before anything is typed.
@@ -205,7 +205,7 @@ fn switches_to_uzu_from_the_pane_and_chats_through_it() {
         let chat = s.chat.get();
         !chat.busy && chat.messages.len() >= 2
     });
-    let reply = live.state.chat.get().messages[1].text.clone();
+    let reply = live.state.chat.get().messages[1].text().to_owned();
     println!("reply: {reply}");
     assert!(!reply.is_empty());
     process.stop();

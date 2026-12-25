@@ -43,7 +43,8 @@ Appearance switches system, dark/light and accent.
 
 ## Works against the real backend
 
-- Chat with streamed replies, Markdown (headings, lists, quotes, code), a working row, stop,
+- Chat with streamed replies, Markdown (headings, lists, quotes, code), tool-call cards (the
+  agent's tool runs shown inline with status and result, failures in red), a working row, stop,
   with motion: a new reply fades and slides in (~260ms), the wait indicator breathes.
   conversations grouped by recency, approval and single-question prompts.
 - Model picker (`/api/model/options`, `/api/model/set`).
@@ -53,7 +54,7 @@ Appearance switches system, dark/light and accent.
 
 ## Not ported
 
-Attachments, tool output cards, inline bold/code styling, provider setup (API keys),
+Attachments, inline bold/code styling, provider setup (API keys),
 sudo/secret/vault prompts, multi-question clarify, profiles, most settings, cron, skills,
 messaging, tray, deep links, updater.
 

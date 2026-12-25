@@ -11,7 +11,7 @@ use astra::widgets::ViewNode;
 use std::cell::Cell;
 
 use super::markdown::{parse, Block};
-use super::{anim, column_width, ChatState, Message};
+use super::{anim, column_width, tool_card, ChatState, Message};
 use crate::api::rest::Write;
 use crate::app::{write, AppState, TRANSCRIPT};
 use crate::design::Theme;
@@ -123,40 +123,49 @@ fn block_view(block: &Block, width: f32, th: Theme) -> ViewNode {
 /// fades in and slides up a few pixels (a shrinking top margin), matching the Electron reply.
 fn message_view(message: &Message, reveal: f32, width: f32, th: Theme) -> ViewNode {
     let slide = (1.0 - reveal) * 8.0;
-    if message.user {
-        let bubble = container(
-            text(message.text.clone())
-                .font_size(th.t.chat)
-                .line_height(th.t.line)
-                .foreground(rgba(th.c.text))
-                .wrap(true)
-                .max_size(width * 0.8, 100_000.0),
-        )
-        .pad_xy(14.0, 10.0)
-        .rounded(th.r.surface + 4.0)
-        .background(rgba(th.c.user_bubble))
-        .border(1.0, rgba(th.c.user_bubble_stroke))
-        .a11y_label(format!("You: {}", message.text));
-        return node(
-            HStack::new(0.0)
-                .push(bubble)
-                .width(width)
-                .justify_content(MainJustify::End)
+    match message {
+        Message::User(body) => {
+            let bubble = container(
+                text(body.clone())
+                    .font_size(th.t.chat)
+                    .line_height(th.t.line)
+                    .foreground(rgba(th.c.text))
+                    .wrap(true)
+                    .max_size(width * 0.8, 100_000.0),
+            )
+            .pad_xy(14.0, 10.0)
+            .rounded(th.r.surface + 4.0)
+            .background(rgba(th.c.user_bubble))
+            .border(1.0, rgba(th.c.user_bubble_stroke))
+            .a11y_label(format!("You: {body}"));
+            node(
+                HStack::new(0.0)
+                    .push(bubble)
+                    .width(width)
+                    .justify_content(MainJustify::End)
+                    .margin_xy(0.0, slide)
+                    .opacity(reveal),
+            )
+        }
+        Message::Assistant(body) => {
+            let mut column = VStack::new(12.0);
+            for block in parse(body) {
+                column = column.push(block_view(&block, width, th));
+            }
+            node(
+                column
+                    .width(width)
+                    .margin_xy(0.0, slide)
+                    .opacity(reveal)
+                    .a11y_label(format!("Hermes: {body}")),
+            )
+        }
+        Message::Tool(call) => node(
+            tool_card::card(call, width, th)
                 .margin_xy(0.0, slide)
                 .opacity(reveal),
-        );
+        ),
     }
-    let mut column = VStack::new(12.0);
-    for block in parse(&message.text) {
-        column = column.push(block_view(&block, width, th));
-    }
-    node(
-        column
-            .width(width)
-            .margin_xy(0.0, slide)
-            .opacity(reveal)
-            .a11y_label(format!("Hermes: {}", message.text)),
-    )
 }
 
 /// The row under a running turn: a brand pixel and what the agent is doing.
@@ -317,7 +326,7 @@ pub fn transcript(
         && chat
             .messages
             .last()
-            .is_none_or(|m| m.user || m.text.is_empty());
+            .is_none_or(|m| m.is_user() || m.text().is_empty());
     if waiting || (chat.busy && !chat.activity.is_empty()) {
         list = list.push(working(&chat.activity, th));
     }

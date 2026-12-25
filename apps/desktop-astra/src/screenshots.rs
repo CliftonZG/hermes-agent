@@ -11,7 +11,7 @@ use astra::testing::TestScene;
 use astra_render_software::RgbaCanvas;
 use astra_text::{FontStyle, TextEngine};
 
-use crate::api::gateway::{Ask, Event};
+use crate::api::gateway::{Ask, Event, ToolCall};
 use crate::api::model::{
     EngineInfo, Job, LocalModelsStatus, ModelCatalog, Provider, SessionSummary, StagedModel,
 };
@@ -183,6 +183,42 @@ fn screenshots() {
     let state = connected(Mode::Dark);
     reply(state);
     shoot("chat-reply", state);
+
+    let state = connected(Mode::Dark);
+    state.open_session("s1".into());
+    state.apply_event(Event::Opened {
+        stored_id: "s1".into(),
+        messages: vec![],
+    });
+    state.send("Fix the failing build");
+    state.apply_event(Event::ReplyStarted);
+    state.apply_event(Event::Delta(
+        "Let me reproduce it and look at the error.".into(),
+    ));
+    state.apply_event(Event::ToolComplete(ToolCall {
+        id: "a".into(),
+        name: "bash".into(),
+        context: "cargo build".into(),
+        result: "error[E0432]: unresolved import `crate::theme`\n  --> src/screenshots.rs:20:12\nerror: could not compile `hermes-desktop-astra`".into(),
+        error: Some(true),
+    }));
+    state.apply_event(Event::Delta(
+        "The theme module moved. I'll fix the import.".into(),
+    ));
+    state.apply_event(Event::ToolComplete(ToolCall {
+        id: "b".into(),
+        name: "edit_file".into(),
+        context: "src/screenshots.rs".into(),
+        result: "Applied 1 change".into(),
+        error: Some(false),
+    }));
+    state.apply_event(Event::ToolStart(ToolCall {
+        id: "c".into(),
+        name: "bash".into(),
+        context: "cargo build".into(),
+        ..ToolCall::default()
+    }));
+    shoot("chat-tools", state);
 
     let state = connected(Mode::Light);
     reply(state);

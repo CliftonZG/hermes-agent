@@ -44,6 +44,63 @@ pub struct Ask {
     pub options: Vec<(String, Value)>,
 }
 
+/// A tool the agent ran (or is running): its `tool.start` identity, filled in by `tool.complete`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ToolCall {
+    /// `tool_id` / `tool_call_id`, matching a start to its completion.
+    pub id: String,
+    /// The tool's name (e.g. `bash`, `edit_file`, `web_search`).
+    pub name: String,
+    /// A short preview of what it does (the backend's `context`, e.g. "edit app.rs").
+    pub context: String,
+    /// The bounded result once complete; empty while running.
+    pub result: String,
+    /// `None` while running, `Some(true)` when it failed.
+    pub error: Option<bool>,
+}
+
+impl ToolCall {
+    fn start(payload: &Value) -> Self {
+        let id = str_of(payload, "tool_id");
+        let id = if id.is_empty() {
+            str_of(payload, "tool_call_id")
+        } else {
+            id
+        };
+        let name = str_of(payload, "name");
+        let name = if name.is_empty() {
+            str_of(payload, "tool_name")
+        } else {
+            name
+        };
+        Self {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            context: str_of(payload, "context").to_owned(),
+            result: String::new(),
+            error: None,
+        }
+    }
+
+    fn complete(payload: &Value) -> Self {
+        let mut call = Self::start(payload);
+        call.result = str_of(payload, "result").to_owned();
+        call.error = Some(
+            payload
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
+        call
+    }
+
+    /// Whether this call is still running.
+    #[must_use]
+    pub fn running(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
 /// What the UI is told.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -64,6 +121,10 @@ pub enum Event {
         failed: bool,
     },
     Activity(String),
+    /// The agent started a tool call.
+    ToolStart(ToolCall),
+    /// A tool call finished (matched to its start by id).
+    ToolComplete(ToolCall),
     Ask(Ask),
     AskClosed(String),
     Error(String),
@@ -284,10 +345,8 @@ impl Protocol {
                 failed: str_of(&payload, "status") == "error",
             }],
             "thinking.delta" | "status.update" => vec![Event::Activity(text)],
-            "tool.start" => vec![Event::Activity(format!(
-                "Running {}…",
-                str_of(&payload, "name")
-            ))],
+            "tool.start" => vec![Event::ToolStart(ToolCall::start(&payload))],
+            "tool.complete" => vec![Event::ToolComplete(ToolCall::complete(&payload))],
             "error" => vec![Event::Error(str_of(&payload, "message").to_owned())],
             _ => Vec::new(),
         }
@@ -441,6 +500,42 @@ mod tests {
                 failed: false
             }]
         );
+    }
+
+    #[test]
+    fn tool_start_and_complete_become_tool_events() {
+        let mut p = Protocol::default();
+        let create = p.on_command(Command::Submit { text: "hi".into() });
+        p.on_frame(&reply(&create[0], json!({"session_id": "s1"})));
+        let start = event(
+            "s1",
+            "tool.start",
+            json!({"tool_id": "t1", "name": "bash", "context": "ls -la", "args": {}}),
+        );
+        match &p.on_frame(&start).0[..] {
+            [Event::ToolStart(call)] => {
+                assert_eq!(
+                    (call.id.as_str(), call.name.as_str(), call.context.as_str()),
+                    ("t1", "bash", "ls -la")
+                );
+                assert!(call.running());
+            }
+            other => panic!("expected a ToolStart, got {other:?}"),
+        }
+        let done = event(
+            "s1",
+            "tool.complete",
+            json!({"tool_id": "t1", "name": "bash", "context": "ls -la",
+                   "result": "file.txt", "is_error": false}),
+        );
+        match &p.on_frame(&done).0[..] {
+            [Event::ToolComplete(call)] => {
+                assert_eq!(call.id, "t1");
+                assert_eq!(call.result, "file.txt");
+                assert_eq!(call.error, Some(false));
+            }
+            other => panic!("expected a ToolComplete, got {other:?}"),
+        }
     }
 
     #[test]

@@ -196,6 +196,42 @@ fn a_starter_prompt_sends_itself_and_shows_the_working_row() {
 }
 
 #[test]
+fn tool_calls_render_as_cards_in_the_transcript() {
+    use crate::api::gateway::ToolCall;
+    let mut ui = Ui::connected(Destination::Chat);
+    ui.state.send("fix the build");
+    ui.state.apply_event(Event::ReplyStarted);
+    ui.state
+        .apply_event(Event::Delta("Looking into it.".into()));
+    ui.state.apply_event(Event::ToolStart(ToolCall {
+        id: "t1".into(),
+        name: "bash".into(),
+        context: "cargo build".into(),
+        ..ToolCall::default()
+    }));
+    // A running tool shows its card (running state in the a11y label).
+    assert!(ui.shows("Bash cargo build (running)"));
+    ui.state.apply_event(Event::ToolComplete(ToolCall {
+        id: "t1".into(),
+        name: "bash".into(),
+        context: "cargo build".into(),
+        result: "Compiling\nFinished".into(),
+        error: Some(false),
+    }));
+    // The same card is now complete and carries its result.
+    assert!(ui.shows("Bash cargo build: Compiling"));
+    // A failing tool reads as failed.
+    ui.state.apply_event(Event::ToolComplete(ToolCall {
+        id: "t2".into(),
+        name: "web_search".into(),
+        context: "rust async".into(),
+        result: "network error".into(),
+        error: Some(true),
+    }));
+    assert!(ui.shows("Web search rust async: failed — network error"));
+}
+
+#[test]
 fn with_no_model_one_click_sets_up_a_local_model() {
     let mut ui = Ui::new(Destination::Chat);
     ui.state.apply_event(Event::Connected);

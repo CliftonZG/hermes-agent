@@ -6,6 +6,7 @@ pub mod composer;
 pub mod markdown;
 pub mod session_list;
 pub mod state;
+pub mod tool_card;
 pub mod transcript;
 
 pub use session_list::panel;
