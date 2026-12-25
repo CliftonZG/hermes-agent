@@ -16,10 +16,10 @@ use crate::api::model::{
     EngineInfo, Job, LocalModelsStatus, ModelCatalog, Provider, SessionSummary, StagedModel,
 };
 use crate::app::{root_view, AppState};
+use crate::design::{FontSlot, Mode};
 use crate::shell::nav::Destination;
-use crate::theme::Mode;
 
-const SIZE: (f32, f32) = (1180.0, 760.0);
+const SIZE: (f32, f32) = (1280.0, 820.0);
 const SCALE: f32 = 2.0;
 
 fn shoot(name: &str, state: AppState) {
@@ -27,19 +27,39 @@ fn shoot(name: &str, state: AppState) {
         max_width: SIZE.0,
         max_height: SIZE.1,
     });
-    let palette = state.mode.get().palette();
-    scene.host.set_theme(palette.to_tokens());
+    let th = state.theme();
+    scene.host.set_theme(th.to_tokens());
+    // Bind the design system's fonts on both engines, as the app does at launch.
+    let mut engine = TextEngine::new();
+    for (slot, bytes, weight) in state.appearance.get().system().font_bindings() {
+        let style = match slot {
+            FontSlot::Sans => FontStyle::Sans,
+            FontSlot::SansMedium => FontStyle::SansMedium,
+            FontSlot::SansBold => FontStyle::SansBold,
+            FontSlot::Display => FontStyle::Display,
+        };
+        scene
+            .host
+            .text_engine
+            .register_font(style, bytes.clone(), weight);
+        engine.register_font(style, bytes, weight);
+    }
     let build = move || root_view(state, SIZE);
     scene.render_with(build);
     // A second frame applies scroll requests against measured content.
     let frame = scene.render_with(build);
-    let bg = palette.window_bg.map(|c| (c * 255.0).round() as u8);
+    let bg = th.c.canvas.0.map(|c: f32| (c * 255.0).round() as u8);
     let mut canvas = RgbaCanvas::new((SIZE.0 * SCALE) as u32, (SIZE.1 * SCALE) as u32, bg);
-    let mut engine = TextEngine::new();
     canvas.render_with_text(&frame.display_list, SCALE, &mut engine, FontStyle::Sans);
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("screenshots");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(format!("{name}.png")), canvas.to_png().unwrap()).unwrap();
+}
+
+fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
 }
 
 fn engines() -> Vec<EngineInfo> {
@@ -63,19 +83,21 @@ fn engines() -> Vec<EngineInfo> {
 
 fn connected(mode: Mode) -> AppState {
     let state = AppState::new();
-    state.mode.set(mode);
+    state.set_mode(mode);
     state.apply_event(Event::Connected);
     state.sessions.set(Rc::new(vec![
         SessionSummary {
             id: "s1".into(),
             title: Some("Plan the release notes".into()),
             message_count: 6,
+            last_active: Some(now()),
             ..SessionSummary::default()
         },
         SessionSummary {
             id: "s2".into(),
             title: Some("Why is the build slow?".into()),
             message_count: 2,
+            last_active: Some(now() - 3.0 * 86_400.0),
             ..SessionSummary::default()
         },
     ]));
@@ -113,13 +135,7 @@ fn connected(mode: Mode) -> AppState {
     state
 }
 
-#[test]
-#[ignore = "writes PNG files; run with --ignored"]
-fn screenshots() {
-    let state = connected(Mode::Dark);
-    shoot("chat-empty", state);
-
-    let state = connected(Mode::Dark);
+fn reply(state: AppState) {
     state.open_session("s1".into());
     state.apply_event(Event::Opened {
         stored_id: "s1".into(),
@@ -130,7 +146,7 @@ fn screenshots() {
     state.apply_event(Event::Delta(
         "## Release notes\nHermes can now run local models with **mirai uzu** on Apple Silicon.\n\n\
          - Pick the engine under Local Models\n- Switching restarts a running server\n\n\
-         To try it from a terminal:\n```sh\nbrew install --cask mirai\nhermes serve\n```\n\
+         To try it from a terminal:\n```sh\nhermes serve --port 0\n```\n\
          > uzu loads one model at a time."
             .into(),
     ));
@@ -138,9 +154,37 @@ fn screenshots() {
         text: String::new(),
         failed: false,
     });
+}
+
+#[test]
+#[ignore = "writes PNG files; run with --ignored"]
+fn screenshots() {
+    let state = AppState::new();
+    state.apply_event(Event::Setup(
+        "Downloading uv for aarch64-apple-darwin".into(),
+    ));
+    state.apply_event(Event::Setup(
+        "Installing Hermes and the Python it needs (first launch only)".into(),
+    ));
+    state.apply_event(Event::Setup("Resolved 214 packages in 12ms".into()));
+    shoot("setup", state);
+
+    let state = connected(Mode::Dark);
+    shoot("chat-empty", state);
+
+    let state = connected(Mode::Dark);
+    state.catalog.set(Rc::new(ModelCatalog::default()));
+    shoot("chat-no-model", state);
+
+    let state = connected(Mode::Dark);
+    reply(state);
     shoot("chat-reply", state);
 
     let state = connected(Mode::Light);
+    reply(state);
+    shoot("chat-reply-light", state);
+
+    let state = connected(Mode::Dark);
     state.send("Delete the build directory");
     state.apply_event(Event::Ask(Ask {
         id: "srq-1".into(),
@@ -151,7 +195,7 @@ fn screenshots() {
             ("Deny".into(), serde_json::json!({"choice": "deny"})),
         ],
     }));
-    shoot("chat-approval-light", state);
+    shoot("chat-approval", state);
 
     let state = connected(Mode::Dark);
     state.destination.set(Destination::LocalModels);
@@ -183,4 +227,13 @@ fn screenshots() {
     let state = connected(Mode::Dark);
     state.destination.set(Destination::Models);
     shoot("models", state);
+
+    let state = connected(Mode::Dark);
+    state.destination.set(Destination::Settings);
+    shoot("settings", state);
+
+    let state = connected(Mode::Dark);
+    state.set_design_system("classic".into());
+    reply(state);
+    shoot("classic-chat-reply", state);
 }

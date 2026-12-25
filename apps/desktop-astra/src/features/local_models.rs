@@ -1,15 +1,17 @@
-//! The managed local runtime: which engine runs it (llama.cpp or mirai uzu), whether it is
-//! running, what it is doing, and the downloaded models it can serve.
+//! Local models: the server, what it is doing, which engine runs it (llama.cpp or mirai uzu) and
+//! the downloaded models. Every action runs in the app; none sends the person to a terminal.
 
 use astra::prelude::*;
-use astra::widgets::current_field_value;
+use astra::widgets::{current_field_value, ViewNode};
 
 use crate::api::model::{EngineInfo, Job, LocalModelsStatus};
 use crate::api::rest::Write;
 use crate::app::{write, AppState};
-use crate::features::area_heading;
-use crate::theme::Palette;
-use crate::ui::{action_button, badge, banner, card, card_title, progress, status_dot, Tone};
+use crate::design::Theme;
+use crate::ui::{
+    badge, banner, bar, btn, card, card_row, field, hairline, node, page_header, rgba, section,
+    status_dot, Tone, Variant,
+};
 
 pub const AREA_LABEL: &str = "Local Models";
 
@@ -21,7 +23,7 @@ pub const DEFAULT_UZU_MODEL: &str = "trymirai/Qwen3.5-0.8B-M";
 
 fn describe(engine: &EngineInfo) -> &'static str {
     match engine.name.as_str() {
-        "llamacpp" => "Runs downloaded GGUF models on NVIDIA, AMD, Intel, Apple GPUs or the CPU.",
+        "llamacpp" => "Runs downloaded GGUF models on any GPU or the CPU.",
         "uzu" => {
             "Mirai's engine for Apple Silicon. Loads one model, downloading it on first start."
         }
@@ -46,7 +48,7 @@ fn switch_request(engine: &EngineInfo, start: bool) -> Write {
     }
 }
 
-fn server_card(status: &LocalModelsStatus, width: f32, palette: Palette) -> impl View {
+fn server_card(status: &LocalModelsStatus, width: f32, th: Theme) -> impl View {
     let selected = status.selected_engine();
     let single_model = selected.is_some_and(|e| e.single_model);
     let (tone, line) = if status.server_running {
@@ -61,284 +63,349 @@ fn server_card(status: &LocalModelsStatus, width: f32, palette: Palette) -> impl
     } else {
         (Tone::Neutral, status.readiness_label().to_owned())
     };
-    let mut column = VStack::new(12.0)
-        .push(card_title(
-            "Local server",
-            Some("Hermes starts it on demand and routes the Local provider to it."),
-            palette,
-        ))
-        .push(
-            HStack::new(8.0)
-                .push(status_dot(tone, palette))
-                .push(text(line.clone()).font_size(13.0).foreground(palette.text))
-                .align_items(CrossAlign::Center)
-                .a11y_label(line),
-        );
-    if let Some(url) = &status.server_base_url {
-        column = column.push(
-            text(format!("Endpoint {url}"))
-                .font_size(12.0)
-                .mono()
-                .foreground(palette.text_muted),
-        );
-    }
-    let mut buttons = HStack::new(8.0);
-    if status.server_running {
-        buttons = buttons.push(action_button("Stop server", false, || {
+    let action: Option<ViewNode> = if status.server_running {
+        Some(node(btn("Stop server", Variant::Secondary, th, || {
             write(Write::Server { start: false });
-        }));
+        })))
     } else if single_model {
-        if let Some(engine) = selected.filter(|e| e.installed).cloned() {
-            buttons = buttons.push(action_button("Start server", true, move || {
+        selected.filter(|e| e.installed).cloned().map(|engine| {
+            node(btn("Start server", Variant::Primary, th, move || {
                 write(switch_request(&engine, true));
-            }));
-        }
+            }))
+        })
     } else if status.runtime_installed {
-        buttons = buttons.push(action_button("Start server", true, || {
+        Some(node(btn("Start server", Variant::Primary, th, || {
             write(Write::Server { start: true });
-        }));
+        })))
     } else {
-        buttons = buttons.push(action_button("Install runtime", true, || {
+        Some(node(btn("Install runtime", Variant::Primary, th, || {
             write(Write::InstallRuntime);
-        }));
-    }
-    if !single_model && status.models.is_empty() {
-        buttons = buttons.push(action_button(
-            "Quickstart",
-            !status.runtime_installed,
-            || {
-                write(Write::Quickstart);
-            },
+        })))
+    };
+    let status_line = HStack::new(8.0)
+        .push(status_dot(tone, th))
+        .push(
+            text(line.clone())
+                .font_size(th.t.body)
+                .medium()
+                .foreground(rgba(th.c.text)),
+        )
+        .align_items(CrossAlign::Center)
+        .a11y_label(line);
+    let mut rows = VStack::new(0.0).push(
+        HStack::new(12.0)
+            .push(
+                VStack::new(4.0).push(status_line).push(
+                    text("Hermes starts it when a local model is needed and routes the Local provider to it.")
+                        .font_size(th.t.meta)
+                        .foreground(rgba(th.c.text_tertiary))
+                        .wrap(true)
+                        .max_size(width - 220.0, 100.0),
+                ),
+            )
+            .push(spacer())
+            .push(action.unwrap_or_else(|| node(box_view().size(1.0, 1.0))))
+            .align_items(CrossAlign::Center)
+            .width(width - 32.0)
+            .pad_xy(0.0, 16.0),
+    );
+    if let Some(url) = &status.server_base_url {
+        rows = rows.push(hairline(width - 32.0, th)).push(card_row(
+            "Endpoint",
+            None,
+            Some(node(
+                text(url.clone())
+                    .font_size(th.t.meta)
+                    .mono()
+                    .foreground(rgba(th.c.text_tertiary)),
+            )),
+            width,
+            th,
         ));
     }
-    card(column.push(buttons), width, palette)
+    card(rows, width, th)
 }
 
-fn engine_row(
-    engine: &EngineInfo,
-    status: &LocalModelsStatus,
-    width: f32,
-    palette: Palette,
-) -> impl View {
+fn engine_row(engine: &EngineInfo, status: &LocalModelsStatus, width: f32, th: Theme) -> impl View {
     let selected = status.engine.as_deref() == Some(engine.name.as_str());
     let name = engine.display_name().to_owned();
-    let indicator = if selected {
-        dot(12.0).background(palette.accent)
-    } else {
-        dot(12.0).background(palette.border)
-    };
     let (label, tone) = if engine.installed {
         ("Installed", Tone::Good)
     } else {
         ("Not installed", Tone::Neutral)
+    };
+    let radio = if selected {
+        node(
+            HStack::new(0.0)
+                .push(dot(8.0).background(rgba(th.c.on_brand)))
+                .size(18.0, 18.0)
+                .align_items(CrossAlign::Center)
+                .justify_content(MainJustify::Center)
+                .rounded(th.r.round)
+                .background(rgba(th.c.brand)),
+        )
+    } else {
+        node(
+            box_view()
+                .size(18.0, 18.0)
+                .rounded(th.r.round)
+                .background(rgba(th.c.field))
+                .border(1.5, rgba(th.c.stroke_control)),
+        )
     };
     let mut detail = VStack::new(4.0)
         .push(
             HStack::new(8.0)
                 .push(
                     text(name.clone())
-                        .font_size(14.0)
-                        .semibold()
-                        .foreground(palette.text),
+                        .font_size(th.t.body)
+                        .medium()
+                        .foreground(rgba(th.c.text)),
                 )
-                .push(badge(label, tone, palette))
+                .push(badge(label, tone, th))
                 .align_items(CrossAlign::Center),
         )
         .push(
             text(describe(engine))
-                .font_size(12.0)
-                .foreground(palette.text_muted)
+                .font_size(th.t.meta)
+                .foreground(rgba(th.c.text_tertiary))
                 .wrap(true)
-                .max_size(width - 90.0, 200.0),
+                .max_size(width - 240.0, 200.0),
         );
     if let Some(hint) = engine.install_hint.as_deref().filter(|_| !engine.installed) {
         detail = detail.push(
             text(hint.to_owned())
-                .font_size(12.0)
-                .foreground(palette.warning)
+                .font_size(th.t.meta)
+                .foreground(rgba(th.c.pending))
                 .wrap(true)
-                .max_size(width - 90.0, 200.0),
+                .max_size(width - 240.0, 200.0),
         );
     }
-    let request = switch_request(engine, status.server_running);
-    HStack::new(12.0)
-        .push(indicator)
-        .push(detail)
-        .align_items(CrossAlign::Start)
-        .width(width - 32.0)
-        .pad(12.0)
-        .rounded(10.0)
-        .background(if selected {
-            palette.selected_bg
-        } else {
-            palette.surface_bg
-        })
-        .border(
-            1.0,
-            if selected {
-                palette.accent
-            } else {
-                palette.border
+    let trailing: ViewNode = if !engine.installed && engine.single_model && engine.can_install {
+        let name = engine.name.clone();
+        node(btn(
+            &format!("Install {}", engine.display_name()),
+            Variant::Outline,
+            th,
+            move || {
+                write(Write::InstallEngine(name.clone()));
             },
-        )
+        ))
+    } else if selected {
+        node(badge("In use", Tone::Brand, th))
+    } else {
+        node(box_view().size(1.0, 1.0))
+    };
+    let request = switch_request(engine, status.server_running);
+    HStack::new(14.0)
+        .push(radio)
+        .push(detail)
+        .push(spacer())
+        .push(trailing)
+        .align_items(CrossAlign::Center)
+        .width(width - 32.0)
+        .pad_xy(0.0, 14.0)
+        .hover_background(rgba(th.c.row_hover.alpha(0.0)))
         .selected(selected)
         .role(SemanticsRoleTag::ListItem)
         .a11y_label(name)
         .on_click(move || write(request.clone()))
 }
 
-fn model_picker(engine: &EngineInfo, width: f32, palette: Palette) -> impl View {
+fn model_picker(engine: &EngineInfo, width: f32, th: Theme) -> impl View {
     let placeholder = engine
         .model
         .clone()
         .unwrap_or_else(|| DEFAULT_UZU_MODEL.to_owned());
     let start = engine.clone();
+    let submit = engine.clone();
     let label = format!("Start {}", engine.display_name());
     VStack::new(8.0)
         .push(
-            text("Model (a Mirai repo id such as trymirai/Qwen3.5-0.8B-M, or a local folder)")
-                .font_size(12.0)
-                .foreground(palette.text_muted)
-                .wrap(true)
-                .max_size(width - 32.0, 100.0),
+            text("Model")
+                .font_size(th.t.body)
+                .medium()
+                .foreground(rgba(th.c.text)),
         )
         .push(
-            HStack::new(8.0)
+            text("A Mirai repository id such as trymirai/Qwen3.5-0.8B-M, or a model folder.")
+                .font_size(th.t.meta)
+                .foreground(rgba(th.c.text_tertiary)),
+        )
+        .push(
+            HStack::new(10.0)
                 .push(
-                    text_field(placeholder)
-                        .field_id(ENGINE_MODEL_FIELD)
-                        .width((width - 200.0).max(200.0))
-                        .height(38.0)
-                        .foreground(palette.text)
-                        .background(palette.window_bg)
-                        .rounded(8.0)
-                        .a11y_label("Engine model")
-                        .on_text_submit({
-                            let engine = engine.clone();
-                            move |_| write(switch_request(&engine, true))
-                        }),
+                    field(
+                        ENGINE_MODEL_FIELD,
+                        &placeholder,
+                        "Engine model",
+                        width - 210.0,
+                        th,
+                    )
+                    .on_text_submit(move |_| write(switch_request(&submit, true))),
                 )
-                .push(action_button(&label, true, move || {
+                .push(btn(&label, Variant::Primary, th, move || {
                     write(switch_request(&start, true));
                 }))
                 .align_items(CrossAlign::Center),
         )
+        .width(width - 32.0)
+        .pad_xy(0.0, 14.0)
 }
 
-fn engine_card(status: &LocalModelsStatus, width: f32, palette: Palette) -> impl View {
-    let mut column = VStack::new(10.0).push(card_title(
-        "Inference engine",
-        Some("The program that runs local models. Switching restarts a running server."),
-        palette,
-    ));
-    for engine in &status.available_engines {
-        column = column.push(engine_row(engine, status, width, palette));
+fn engine_card(status: &LocalModelsStatus, width: f32, th: Theme) -> impl View {
+    let mut rows = VStack::new(0.0);
+    for (index, engine) in status.available_engines.iter().enumerate() {
+        if index > 0 {
+            rows = rows.push(hairline(width - 32.0, th));
+        }
+        rows = rows.push(engine_row(engine, status, width, th));
     }
     if let Some(engine) = status
         .selected_engine()
         .filter(|e| e.single_model && e.installed)
     {
-        column = column.push(model_picker(engine, width, palette));
+        rows = rows
+            .push(hairline(width - 32.0, th))
+            .push(model_picker(engine, width, th));
     }
-    card(column, width, palette)
+    card(rows, width, th)
 }
 
-fn jobs_card(jobs: &[Job], width: f32, palette: Palette) -> impl View {
-    let mut column = VStack::new(12.0).push(card_title("Activity", None, palette));
-    for job in jobs {
-        if let Some(error) = &job.error {
-            column = column.push(banner(
-                format!("{} failed: {error}", job.headline()),
-                Tone::Bad,
-                width - 32.0,
-                palette,
-            ));
-            continue;
+fn jobs_card(jobs: &[Job], width: f32, th: Theme) -> impl View {
+    let mut rows = VStack::new(0.0);
+    for (index, job) in jobs.iter().enumerate() {
+        if index > 0 {
+            rows = rows.push(hairline(width - 32.0, th));
         }
-        let detail = if job.detail.is_empty() {
+        let detail = if let Some(error) = &job.error {
+            error.clone()
+        } else if job.detail.is_empty() {
             job.phase.replace('-', " ")
         } else {
             job.detail.clone()
         };
-        let percent = job
-            .percent
-            .map(|p| format!(" · {p:.0}%"))
-            .unwrap_or_default();
-        column = column.push(progress(
-            format!("{} — {detail}{percent}", job.headline()),
-            job.percent.map(|p| p / 100.0),
-            width - 32.0,
-            palette,
-        ));
-    }
-    card(column, width, palette)
-}
-
-fn models_card(status: &LocalModelsStatus, width: f32, palette: Palette) -> impl View {
-    let mut column = VStack::new(8.0).push(card_title(
-        "Downloaded models",
-        Some("Click one to make it the default for new chats."),
-        palette,
-    ));
-    if status.models.is_empty() {
+        let mut column = VStack::new(6.0).push(
+            HStack::new(8.0)
+                .push(status_dot(
+                    if job.error.is_some() {
+                        Tone::Bad
+                    } else {
+                        Tone::Busy
+                    },
+                    th,
+                ))
+                .push(
+                    text(job.headline())
+                        .font_size(th.t.body)
+                        .medium()
+                        .foreground(rgba(th.c.text)),
+                )
+                .push(spacer())
+                .push(
+                    text(job.percent.map(|p| format!("{p:.0}%")).unwrap_or_default())
+                        .font_size(th.t.meta)
+                        .foreground(rgba(th.c.text_tertiary)),
+                )
+                .align_items(CrossAlign::Center)
+                .width(width - 32.0),
+        );
         column = column.push(
-            text("None yet. Quickstart downloads one that fits this machine.")
-                .font_size(13.0)
-                .foreground(palette.text_muted),
+            text(detail.clone())
+                .font_size(th.t.meta)
+                .foreground(rgba(if job.error.is_some() {
+                    th.c.danger_text
+                } else {
+                    th.c.text_tertiary
+                }))
+                .wrap(true)
+                .max_size(width - 32.0, 200.0),
+        );
+        if let Some(p) = job.percent.filter(|_| job.error.is_none()) {
+            column = column.push(bar(p / 100.0, width - 32.0, th));
+        }
+        rows = rows.push(
+            column
+                .pad_xy(0.0, 14.0)
+                .a11y_label(format!("{} — {detail}", job.headline())),
         );
     }
-    for model in &status.models {
+    card(rows, width, th)
+}
+
+fn models_card(status: &LocalModelsStatus, width: f32, th: Theme) -> impl View {
+    let mut rows = VStack::new(0.0);
+    if status.models.is_empty() {
+        rows = rows.push(card_row(
+            "No models downloaded yet",
+            Some("Quickstart picks one that fits this machine, downloads it and makes it the default."),
+            Some(node(btn("Quickstart", Variant::Primary, th, || {
+                write(Write::Quickstart);
+            }))),
+            width,
+            th,
+        ));
+    }
+    for (index, model) in status.models.iter().enumerate() {
+        if index > 0 {
+            rows = rows.push(hairline(width - 32.0, th));
+        }
         let active = status.active_model_id.as_deref() == Some(model.id.as_str());
         let loaded = status.loaded_models.contains_key(&model.id);
         let id = model.id.clone();
-        let mut row = HStack::new(10.0)
-            .push(
-                text(model.id.clone())
-                    .font_size(13.0)
-                    .foreground(if active { palette.accent } else { palette.text }),
-            )
-            .push(
-                text(model.size_label.clone())
-                    .font_size(12.0)
-                    .foreground(palette.text_muted),
-            )
-            .push(spacer());
+        let mut badges = HStack::new(6.0);
         if loaded {
-            row = row.push(badge("In memory", Tone::Good, palette));
+            badges = badges.push(badge("In memory", Tone::Good, th));
         }
         if active {
-            row = row.push(badge("Default", Tone::Neutral, palette));
+            badges = badges.push(badge("Default", Tone::Brand, th));
         }
-        column = column.push(
-            row.align_items(CrossAlign::Center)
+        rows = rows.push(
+            HStack::new(10.0)
+                .push(
+                    VStack::new(3.0)
+                        .push(
+                            text(model.id.clone())
+                                .font_size(th.t.body)
+                                .medium()
+                                .foreground(rgba(th.c.text)),
+                        )
+                        .push(
+                            text(model.size_label.clone())
+                                .font_size(th.t.meta)
+                                .foreground(rgba(th.c.text_tertiary)),
+                        ),
+                )
+                .push(spacer())
+                .push(badges)
+                .align_items(CrossAlign::Center)
                 .width(width - 32.0)
-                .height(38.0)
-                .pad_xy(12.0, 8.0)
-                .rounded(8.0)
-                .background(if active {
-                    palette.selected_bg
-                } else {
-                    palette.hover_bg
-                })
+                .pad_xy(0.0, 12.0)
                 .selected(active)
                 .role(SemanticsRoleTag::ListItem)
                 .a11y_label(model.id.clone())
                 .on_click(move || write(Write::Activate(id.clone()))),
         );
     }
-    card(column, width, palette)
+    card(rows, width, th)
 }
 
 #[must_use]
-pub fn view(state: AppState, width: f32, height: f32, palette: Palette) -> impl View {
-    let card_width = (width - 24.0).min(760.0);
-    let mut column = VStack::new(16.0);
+pub fn view(state: AppState, frame: (f32, f32), th: Theme) -> impl View {
+    let (width, height) = frame;
+    let column = (width - 2.0 * th.s.page_inset).min(th.s.page);
+    let mut page = VStack::new(th.s.rhythm).push(page_header(
+        AREA_LABEL,
+        "Run models on this machine. Hermes installs, starts and stops the engine for you.",
+        column,
+        th,
+    ));
     if let Some(notice) = state.notice.get() {
-        column = column.push(banner(notice, Tone::Bad, card_width, palette));
+        page = page.push(banner(notice, Tone::Bad, column, th));
     }
     if let Some(status) = state.local.get() {
         if status.restart_pending() {
-            column = column.push(banner(
+            page = page.push(banner(
                 format!(
                     "The server is still running {}. Start it again to switch.",
                     status
@@ -346,11 +413,11 @@ pub fn view(state: AppState, width: f32, height: f32, palette: Palette) -> impl 
                         .unwrap_or("the previous engine")
                 ),
                 Tone::Busy,
-                card_width,
-                palette,
+                column,
+                th,
             ));
         }
-        column = column.push(server_card(&status, card_width, palette));
+        page = page.push(server_card(&status, column, th));
         // Running jobs, plus the last few failures so an error stays readable.
         let all = state.jobs.get();
         let mut jobs: Vec<Job> = all.iter().filter(|j| j.is_active()).cloned().collect();
@@ -362,29 +429,34 @@ pub fn view(state: AppState, width: f32, height: f32, palette: Palette) -> impl 
                 .cloned(),
         );
         if !jobs.is_empty() {
-            column = column.push(jobs_card(&jobs, card_width, palette));
+            page = page.push(section("Activity", jobs_card(&jobs, column, th), th));
         }
-        column = column.push(engine_card(&status, card_width, palette));
+        page = page.push(section(
+            "Inference engine",
+            engine_card(&status, column, th),
+            th,
+        ));
         if !status.selected_engine().is_some_and(|e| e.single_model) {
-            column = column.push(models_card(&status, card_width, palette));
+            page = page.push(section(
+                "Downloaded models",
+                models_card(&status, column, th),
+                th,
+            ));
         }
     } else {
-        column = column.push(
-            text("Waiting for the backend…")
-                .font_size(13.0)
-                .foreground(palette.text_muted),
+        page = page.push(
+            text("Waiting for Hermes…")
+                .font_size(th.t.body)
+                .foreground(rgba(th.c.text_tertiary)),
         );
     }
-    let list_height = (height - 80.0).max(160.0);
-    VStack::new(12.0)
-        .push(area_heading(
-            AREA_LABEL,
-            "Run models on this machine with the managed local runtime.",
-            palette,
-        ))
+    scroll_view(width, height, height)
         .push(
-            scroll_view(width, list_height, list_height)
-                .push(column.pad(4.0))
-                .scroll_id("local.pane"),
+            HStack::new(0.0)
+                .push(page.width(column).pad_xy(0.0, th.s.page_top))
+                .width(width)
+                .justify_content(MainJustify::Center),
         )
+        .scroll_id("local.pane")
+        .background(rgba(th.c.stage.alpha(0.0)))
 }

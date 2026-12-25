@@ -1,243 +1,282 @@
-//! The scrolling conversation: message bubbles with basic Markdown, a typing indicator while the
-//! agent works, and a welcome screen with starter prompts when the chat is empty.
+//! The conversation: your messages as bubbles, Hermes's replies as plain Markdown on the stage
+//! (headings, lists, quotes, code fences), a working row while the agent runs, and a welcome
+//! screen with starter prompts, or one-click local setup when no model exists yet.
 //!
-//! Bubbles size to their text: wrapped text measures its own lines inside a `max_size`, and the
-//! scroll view measures its content from layout, so nothing here estimates text height.
+//! Text sizes itself: wrapped text measures its own lines inside a `max_size`, and the scroll view
+//! measures its content from layout, so nothing here estimates text height.
 
 use astra::prelude::*;
 use astra::widgets::ViewNode;
 
 use super::markdown::{parse, Block};
-use super::{ChatState, Message};
-use crate::app::{AppState, TRANSCRIPT};
+use super::{column_width, ChatState, Message};
+use crate::api::rest::Write;
+use crate::app::{write, AppState, TRANSCRIPT};
+use crate::design::Theme;
 use crate::shell::nav::Destination;
-use crate::theme::Palette;
-use crate::ui::{action_button, tint};
+use crate::ui::{btn, display, node, rgba, Variant};
 
 /// Starter prompts on the empty screen. Clicking one sends it.
-pub const SUGGESTIONS: [&str; 3] = [
-    "What can you help me with?",
-    "Summarize the files in my current project",
-    "Write a shell one-liner to find large files",
+pub const SUGGESTIONS: [(&str, &str); 3] = [
+    ("sparkles", "What can you help me with?"),
+    ("folder", "Summarize the files in my current project"),
+    ("terminal", "Write a shell one-liner to find large files"),
 ];
 
-fn block_view(block: &Block, width: f32, palette: Palette) -> ViewNode {
-    let mut next = 0;
-    let body = |value: &str| {
+fn block_view(block: &Block, width: f32, th: Theme) -> ViewNode {
+    let size = th.t.chat;
+    let body = |value: &str, ink| {
         text(value.to_owned())
-            .font_size(14.0)
-            .line_height(1.5)
-            .foreground(palette.text)
+            .font_size(size)
+            .line_height(th.t.line + 0.1)
+            .foreground(rgba(ink))
             .wrap(true)
             .max_size(width, 100_000.0)
     };
     match block {
-        Block::Paragraph(value) => body(value).into_node(&mut next),
-        Block::Heading(value) => text(value.clone())
-            .font_size(16.0)
-            .semibold()
-            .foreground(palette.text)
-            .wrap(true)
-            .max_size(width, 100_000.0)
-            .into_node(&mut next),
-        Block::Item { marker, text: item } => HStack::new(8.0)
-            .push(
-                text(marker.clone())
-                    .font_size(14.0)
-                    .line_height(1.5)
-                    .foreground(palette.text_muted),
-            )
-            .push(body(item).max_size(width - 24.0, 100_000.0))
-            .into_node(&mut next),
-        Block::Quote(value) => HStack::new(10.0)
-            .push(
-                box_view()
-                    .width(3.0)
-                    .height(20.0)
-                    .background(palette.border),
-            )
-            .push(
-                text(value.clone())
-                    .font_size(14.0)
-                    .line_height(1.5)
-                    .foreground(palette.text_muted)
-                    .wrap(true)
-                    .max_size(width - 16.0, 100_000.0),
-            )
-            .into_node(&mut next),
+        Block::Paragraph(value) => node(body(value, th.c.text)),
+        Block::Heading(value) => node(
+            text(value.clone())
+                .font_size(size + 2.0)
+                .semibold()
+                .foreground(rgba(th.c.text))
+                .wrap(true)
+                .max_size(width, 100_000.0)
+                .pad_logical(0.0, 6.0, 0.0, 0.0),
+        ),
+        Block::Item { marker, text: item } => node(
+            HStack::new(10.0)
+                .push(
+                    text(marker.clone())
+                        .font_size(size)
+                        .line_height(th.t.line + 0.1)
+                        .foreground(rgba(th.c.text_tertiary)),
+                )
+                .push(body(item, th.c.text).max_size(width - 24.0, 100_000.0)),
+        ),
+        Block::Quote(value) => node(
+            HStack::new(12.0)
+                .push(
+                    box_view()
+                        .size(2.0, 22.0)
+                        .background(rgba(th.c.stroke_strong)),
+                )
+                .push(body(value, th.c.text_secondary).max_size(width - 16.0, 100_000.0)),
+        ),
         Block::Code { language, code } => {
-            let mut column = VStack::new(6.0);
+            let mut column = VStack::new(8.0);
             if !language.is_empty() {
                 column = column.push(
                     text(language.clone())
-                        .font_size(11.0)
-                        .foreground(palette.text_muted),
+                        .font_size(th.t.micro)
+                        .foreground(rgba(th.c.text_quaternary))
+                        .mono(),
                 );
             }
-            column
-                .push(
-                    text(if code.is_empty() {
-                        " ".into()
-                    } else {
-                        code.clone()
-                    })
-                    .font_size(12.5)
-                    .mono()
-                    .line_height(1.45)
-                    .foreground(palette.text)
-                    .wrap(true)
-                    .max_size(width - 24.0, 100_000.0),
-                )
-                .pad(12.0)
-                .rounded(8.0)
-                .background(palette.window_bg)
-                .border(1.0, palette.border)
-                .into_node(&mut next)
+            node(
+                column
+                    .push(
+                        text(if code.is_empty() {
+                            " ".into()
+                        } else {
+                            code.clone()
+                        })
+                        .font_size(th.t.meta + 0.5)
+                        .mono()
+                        .line_height(1.5)
+                        .foreground(rgba(th.c.text))
+                        .wrap(true)
+                        .max_size(width - 28.0, 100_000.0),
+                    )
+                    .width(width)
+                    .pad(14.0)
+                    .rounded(th.r.surface)
+                    .background(rgba(th.c.code))
+                    .border(1.0, rgba(th.c.hairline)),
+            )
         }
     }
 }
 
-fn bubble(message: &Message, width: f32, palette: Palette) -> impl View {
-    let text_width = (width * 0.78).clamp(220.0, 720.0);
-    let row = |bubble: ViewNode, justify: MainJustify| {
-        HStack::new(0.0)
-            .push(bubble)
-            .width(width)
-            .justify_content(justify)
-    };
-    let mut next = 0;
+fn message_view(message: &Message, width: f32, th: Theme) -> ViewNode {
     if message.user {
-        // Padding lives on a container: on the text node itself it narrows the wrap width
-        // the measure uses, which wraps (and sizes) a line the painter draws unwrapped.
         let bubble = container(
             text(message.text.clone())
-                .font_size(14.0)
-                .line_height(1.5)
-                .foreground(palette.text)
+                .font_size(th.t.chat)
+                .line_height(th.t.line)
+                .foreground(rgba(th.c.text))
                 .wrap(true)
-                .max_size(text_width, 100_000.0),
+                .max_size(width * 0.8, 100_000.0),
         )
         .pad_xy(14.0, 10.0)
-        .rounded(14.0)
-        .background(tint(palette.accent, 0.22))
+        .rounded(th.r.surface + 4.0)
+        .background(rgba(th.c.user_bubble))
+        .border(1.0, rgba(th.c.user_bubble_stroke))
         .a11y_label(format!("You: {}", message.text));
-        return row(bubble.into_node(&mut next), MainJustify::End);
+        return node(
+            HStack::new(0.0)
+                .push(bubble)
+                .width(width)
+                .justify_content(MainJustify::End),
+        );
     }
-    let mut column = VStack::new(10.0);
+    let mut column = VStack::new(12.0);
     for block in parse(&message.text) {
-        column = column.push(block_view(&block, text_width, palette));
+        column = column.push(block_view(&block, width, th));
     }
-    let bubble = VStack::new(6.0)
-        .push(
-            text("Hermes")
-                .font_size(11.0)
-                .semibold()
-                .foreground(palette.accent),
-        )
-        .push(column)
-        .pad_xy(14.0, 10.0)
-        .rounded(14.0)
-        .background(palette.hover_bg)
-        .a11y_label(format!("Hermes: {}", message.text));
-    row(bubble.into_node(&mut next), MainJustify::Start)
+    node(
+        column
+            .width(width)
+            .a11y_label(format!("Hermes: {}", message.text)),
+    )
 }
 
-fn typing(activity: &str, palette: Palette) -> impl View {
+/// The row under a running turn: a brand pixel and what the agent is doing.
+fn working(activity: &str, th: Theme) -> impl View {
     let label = if activity.is_empty() {
-        "Hermes is thinking…".to_owned()
+        "Working…".to_owned()
     } else {
         activity.to_owned()
     };
     HStack::new(10.0)
         .push(
-            HStack::new(4.0)
-                .push(dot(6.0).background(palette.accent))
-                .push(dot(6.0).background(tint(palette.accent, 0.7)))
-                .push(dot(6.0).background(tint(palette.accent, 0.4)))
-                .align_items(CrossAlign::Center),
+            box_view()
+                .size(8.0, 8.0)
+                .rounded(1.0)
+                .background(rgba(th.c.brand_ink)),
         )
         .push(
             text(label.clone())
-                .font_size(13.0)
-                .foreground(palette.text_muted),
+                .font_size(th.t.body)
+                .foreground(rgba(th.c.text_tertiary)),
         )
         .align_items(CrossAlign::Center)
-        .pad_xy(14.0, 10.0)
-        .rounded(14.0)
-        .background(palette.hover_bg)
         .a11y_label(label)
 }
 
-fn welcome(state: AppState, model_ready: bool, width: f32, palette: Palette) -> impl View {
-    let mut column = VStack::new(14.0).push(
-        text("What can Hermes do for you?")
-            .font_size(22.0)
-            .semibold()
-            .foreground(palette.text),
-    );
-    if model_ready {
-        column = column.push(
-            text("Ask anything, or start from one of these.")
-                .font_size(14.0)
-                .foreground(palette.text_muted),
-        );
-        let mut chips = VStack::new(8.0);
-        for prompt in SUGGESTIONS {
-            chips = chips.push(
-                text(prompt)
-                    .font_size(13.0)
-                    .foreground(palette.text)
-                    .pad_xy(14.0, 9.0)
-                    .rounded(999.0)
-                    .background(palette.hover_bg)
-                    .border(1.0, palette.border)
-                    .role(SemanticsRoleTag::Button)
-                    .a11y_label(prompt)
-                    .on_click(move || state.send(prompt)),
-            );
-        }
-        column = column.push(chips.align_items(CrossAlign::Center));
-    } else {
-        column = column
-            .push(
-                text("No model is set up yet. Run one on this Mac, or pick a provider.")
-                    .font_size(14.0)
-                    .foreground(palette.text_muted)
-                    .wrap(true)
-                    .max_size(width - 80.0, 1_000.0),
-            )
-            .push(
-                HStack::new(10.0)
-                    .push(action_button("Set up a local model", true, move || {
-                        state.destination.set(Destination::LocalModels);
-                    }))
-                    .push(action_button("Choose a provider", false, move || {
-                        state.destination.set(Destination::Models);
-                    })),
-            );
-    }
-    column
+fn suggestion(
+    glyph: &'static str,
+    prompt: &'static str,
+    width: f32,
+    th: Theme,
+    state: AppState,
+) -> impl View {
+    HStack::new(12.0)
+        .push(icon(glyph, 16.0).foreground(rgba(th.c.brand_ink)))
+        .push(
+            text(prompt)
+                .font_size(th.t.body)
+                .foreground(rgba(th.c.text)),
+        )
+        .push(spacer())
+        .push(icon("arrow-right", 14.0).foreground(rgba(th.c.text_quaternary)))
         .align_items(CrossAlign::Center)
         .width(width)
-        .pad_xy(0.0, 64.0)
+        .height(46.0)
+        .pad_xy(16.0, 0.0)
+        .rounded(th.r.floating)
+        .background(rgba(th.c.card))
+        .hover_background(rgba(th.c.control_hover))
+        .role(SemanticsRoleTag::Button)
+        .a11y_label(prompt)
+        .on_click(move || state.send(prompt))
+}
+
+/// No model yet: offer to run one on this machine in one click.
+fn setup_offer(state: AppState, width: f32, th: Theme) -> impl View {
+    let running_setup = state.jobs.get().iter().any(|j| j.is_active());
+    let mut card = VStack::new(10.0)
+        .push(
+            HStack::new(10.0)
+                .push(icon("cpu", 18.0).foreground(rgba(th.c.brand_ink)))
+                .push(
+                    text("Run a model on this Mac")
+                        .font_size(th.t.body + 1.0)
+                        .semibold()
+                        .foreground(rgba(th.c.text)),
+                )
+                .align_items(CrossAlign::Center),
+        )
+        .push(
+            text(
+                "Hermes downloads the engine and a model that fits this machine, then starts \
+                 it for you. Nothing to install by hand.",
+            )
+            .font_size(th.t.body - 1.0)
+            .foreground(rgba(th.c.text_secondary))
+            .wrap(true)
+            .max_size(width - 40.0, 200.0),
+        );
+    let actions = if running_setup {
+        HStack::new(10.0).push(
+            text("Setting up… progress is under Local Models.")
+                .font_size(th.t.meta)
+                .foreground(rgba(th.c.text_tertiary)),
+        )
+    } else {
+        HStack::new(10.0)
+            .push(btn(
+                "Set up automatically",
+                Variant::Primary,
+                th,
+                move || {
+                    write(Write::Quickstart);
+                    state.destination.set(Destination::LocalModels);
+                },
+            ))
+            .push(btn("Choose an engine", Variant::Ghost, th, move || {
+                state.destination.set(Destination::LocalModels);
+            }))
+            .push(btn("Use a provider", Variant::Ghost, th, move || {
+                state.destination.set(Destination::Models);
+            }))
+    };
+    card = card.push(actions);
+    card.width(width)
+        .pad(20.0)
+        .rounded(th.r.floating)
+        .background(rgba(th.c.card))
+        .border(1.0, rgba(th.c.hairline))
+}
+
+fn welcome(state: AppState, model_ready: bool, width: f32, th: Theme) -> impl View {
+    let mut column = VStack::new(18.0)
+        .push(box_view().size(1.0, 40.0))
+        .push(display("What should we work on?", th.t.display_lg, th));
+    if model_ready {
+        let mut list = VStack::new(8.0);
+        for (glyph, prompt) in SUGGESTIONS {
+            list = list.push(suggestion(glyph, prompt, width, th, state));
+        }
+        column = column
+            .push(
+                text("Ask anything, or start from one of these.")
+                    .font_size(th.t.body)
+                    .foreground(rgba(th.c.text_secondary)),
+            )
+            .push(list);
+    } else {
+        column = column.push(setup_offer(state, width, th));
+    }
+    column.width(width)
 }
 
 #[must_use]
 pub fn transcript(
     chat: &ChatState,
     state: AppState,
-    model_ready: bool,
     width: f32,
     height: f32,
-    palette: Palette,
+    th: Theme,
 ) -> impl View {
-    let inner = width - 32.0;
-    let mut column = VStack::new(14.0);
+    let column = column_width(width, th);
+    let model_ready = !state.catalog.get().model.is_empty();
+    let mut list = VStack::new(22.0);
     if chat.messages.is_empty() && !chat.busy {
-        column = column.push(welcome(state, model_ready, inner, palette));
+        list = list.push(welcome(state, model_ready, column, th));
     }
     for message in &chat.messages {
-        column = column.push(bubble(message, inner, palette));
+        list = list.push(message_view(message, column, th));
     }
     let waiting = chat.busy
         && chat
@@ -245,14 +284,15 @@ pub fn transcript(
             .last()
             .is_none_or(|m| m.user || m.text.is_empty());
     if waiting || (chat.busy && !chat.activity.is_empty()) {
-        column = column.push(
-            HStack::new(0.0)
-                .push(typing(&chat.activity, palette))
-                .width(inner),
-        );
+        list = list.push(working(&chat.activity, th));
     }
+    let centered = HStack::new(0.0)
+        .push(list.width(column).pad_xy(0.0, 20.0))
+        .width(width)
+        .justify_content(MainJustify::Center);
     // The scroll view measures its content; the declared extent is only a floor.
     scroll_view(width, height, height)
-        .push(column.pad(16.0))
+        .push(centered)
         .scroll_id(TRANSCRIPT)
+        .background(rgba(th.c.stage.alpha(0.0)))
 }

@@ -2,12 +2,12 @@
 
 mod api;
 mod app;
+mod design;
 mod features;
 // The native menu exists only on macOS.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod native;
 mod shell;
-mod theme;
 mod ui;
 
 #[cfg(test)]
@@ -20,11 +20,14 @@ mod ui_tests;
 use std::sync::mpsc;
 
 use api::backend::BackendProcess;
-use app::{connect_outbox, root_view, AppState, Outbox};
-use astra_app::{run_app, AppConfig};
+use app::{connect_outbox, root_view, AppState, Appearance, Outbox};
+use astra_app::{run_app, AppConfig, FontStyle};
+use design::FontSlot;
 
 fn main() {
-    let state = AppState::new();
+    let appearance = Appearance::load();
+    let fonts = appearance.system().font_bindings();
+    let state = AppState::with_appearance(appearance);
     let process = BackendProcess::default();
 
     let (commands, command_rx) = mpsc::channel();
@@ -45,10 +48,19 @@ fn main() {
     let (intent_tx, intents) = mpsc::channel();
     install_native_menu(intent_tx);
 
-    let config = AppConfig::default()
+    let mut config = AppConfig::default()
         .title("Hermes")
-        .size(1180.0, 760.0)
-        .theme(state.mode.get().palette().to_tokens());
+        .size(1280.0, 820.0)
+        .theme(state.theme().to_tokens());
+    for (slot, bytes, weight) in fonts {
+        let style = match slot {
+            FontSlot::Sans => FontStyle::Sans,
+            FontSlot::SansMedium => FontStyle::SansMedium,
+            FontSlot::SansBold => FontStyle::SansBold,
+            FontSlot::Display => FontStyle::Display,
+        };
+        config = config.font(style, bytes, weight);
+    }
 
     let backend = process.clone();
     run_app(config, move || {
@@ -64,7 +76,7 @@ fn main() {
                 std::process::exit(0);
             }
         }
-        astra_app::set_app_theme(state.mode.get().palette().to_tokens());
+        astra_app::set_app_theme(state.theme().to_tokens());
         root_view(state, astra_app::window_size())
     });
     process.stop();

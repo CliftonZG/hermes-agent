@@ -1,41 +1,69 @@
-//! Saved conversations, newest first, with a New chat button.
+//! The chat list panel: a header with New chat, then saved conversations grouped by recency.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use astra::prelude::*;
 
 use crate::api::model::SessionSummary;
 use crate::app::AppState;
-use crate::theme::Palette;
+use crate::design::Theme;
+use crate::ui::{display, icon_btn, keycap, rgba};
 
-pub const WIDTH: f32 = 230.0;
-const ROW_HEIGHT: f32 = 44.0;
+const DAY: f64 = 86_400.0;
 
-fn row(session: &SessionSummary, selected: bool, palette: Palette, state: AppState) -> impl View {
+/// The recency group a session falls in, for `now` (unix seconds).
+#[must_use]
+pub fn group(last_active: Option<f64>, now: f64) -> &'static str {
+    match last_active.map(|t| now - t) {
+        Some(age) if age < DAY => "Today",
+        Some(age) if age < 2.0 * DAY => "Yesterday",
+        Some(age) if age < 7.0 * DAY => "This week",
+        _ => "Older",
+    }
+}
+
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+fn row(
+    session: &SessionSummary,
+    selected: bool,
+    width: f32,
+    th: Theme,
+    state: AppState,
+) -> impl View {
     let (id, title) = (session.id.clone(), session.display_title());
-    let count = match session.message_count {
-        0 => String::new(),
-        1 => "1 message".to_owned(),
-        n => format!("{n} messages"),
-    };
-    VStack::new(2.0)
+    HStack::new(8.0)
         .push(
             text(title.clone())
-                .font_size(13.0)
-                .foreground(palette.text)
-                .semibold()
+                .font_size(th.t.body - 0.5)
+                .foreground(rgba(if selected {
+                    th.c.text
+                } else {
+                    th.c.text_secondary
+                }))
                 .max_lines(1)
                 .ellipsis()
-                .max_size(WIDTH - 36.0, 20.0),
+                .max_size(width - 28.0, 20.0),
         )
-        .push(text(count).font_size(11.0).foreground(palette.text_muted))
-        .width(WIDTH - 12.0)
-        .height(ROW_HEIGHT - 4.0)
-        .pad_xy(12.0, 6.0)
-        .rounded(8.0)
-        .background(if selected {
-            palette.selected_bg
+        .align_items(CrossAlign::Center)
+        .width(width)
+        .height(32.0)
+        .pad_xy(10.0, 0.0)
+        .rounded(th.r.surface)
+        .background(rgba(if selected {
+            th.c.row_selected
         } else {
-            palette.sidebar_bg
-        })
+            th.c.row_hover.alpha(0.0)
+        }))
+        .hover_background(rgba(if selected {
+            th.c.row_selected
+        } else {
+            th.c.row_hover
+        }))
         .selected(selected)
         .role(SemanticsRoleTag::ListItem)
         .a11y_label(title)
@@ -43,46 +71,97 @@ fn row(session: &SessionSummary, selected: bool, palette: Palette, state: AppSta
 }
 
 #[must_use]
-pub fn session_list(
-    sessions: &[SessionSummary],
-    active: Option<&str>,
-    height: f32,
-    palette: Palette,
-    state: AppState,
-) -> impl View {
-    let list_height = (height - 56.0).max(80.0);
-    let mut column = VStack::new(4.0);
+pub fn panel(state: AppState, height: f32, th: Theme) -> impl View {
+    let sessions = state.sessions.get();
+    let active = state.chat.get().session.clone();
+    let inner = th.s.panel - 24.0;
+    let header = HStack::new(8.0)
+        .push(display("Chats", th.t.display_sm, th))
+        .push(spacer())
+        .push(icon_btn("plus", "Start a new chat", 30.0, th, move || {
+            state.new_chat()
+        }))
+        .align_items(CrossAlign::Center)
+        .width(inner);
+    let new_chat = HStack::new(10.0)
+        .push(icon("message", 14.0).foreground(rgba(th.c.text_secondary)))
+        .push(
+            text("New chat")
+                .font_size(th.t.body - 0.5)
+                .foreground(rgba(th.c.text)),
+        )
+        .push(spacer())
+        .push(keycap("⌘N", th))
+        .align_items(CrossAlign::Center)
+        .width(inner)
+        .height(34.0)
+        .pad_xy(10.0, 0.0)
+        .rounded(th.r.surface)
+        .background(rgba(th.c.control))
+        .hover_background(rgba(th.c.control_hover))
+        .role(SemanticsRoleTag::Button)
+        .a11y_label("New chat")
+        .on_click(move || state.new_chat());
+
+    let mut list = VStack::new(2.0);
+    let now = now();
+    let mut last_group = "";
     if sessions.is_empty() {
-        column = column.push(
-            text("Conversations you have appear here.")
-                .font_size(12.0)
-                .foreground(palette.text_muted)
+        list = list.push(
+            text("Your conversations will appear here.")
+                .font_size(th.t.meta)
+                .foreground(rgba(th.c.text_tertiary))
                 .wrap(true)
-                .max_size(WIDTH - 24.0, 200.0)
-                .pad(8.0),
+                .max_size(inner - 16.0, 200.0)
+                .pad_xy(10.0, 8.0),
         );
     }
-    for session in sessions {
-        column = column.push(row(
+    for session in sessions.iter() {
+        let g = group(session.last_active, now);
+        if g != last_group {
+            last_group = g;
+            list = list.push(
+                text(g)
+                    .font_size(th.t.micro)
+                    .medium()
+                    .foreground(rgba(th.c.text_quaternary))
+                    .pad_logical(10.0, 14.0, 0.0, 6.0),
+            );
+        }
+        list = list.push(row(
             session,
-            active == Some(session.id.as_str()),
-            palette,
+            active.as_deref() == Some(session.id.as_str()),
+            inner,
+            th,
             state,
         ));
     }
-    VStack::new(10.0)
+    let list_height = (height - 120.0).max(80.0);
+    VStack::new(12.0)
+        .push(header)
+        .push(new_chat)
         .push(
-            button("+  New chat")
-                .style(ButtonStyle::Primary)
-                .a11y_label("New chat")
-                .on_click(move || state.new_chat())
-                .width(WIDTH),
-        )
-        .push(
-            scroll_view(WIDTH, list_height, list_height)
-                .push(column.pad(6.0))
+            scroll_view(inner, list_height, list_height)
+                .push(list)
                 .scroll_id("chat.sessions")
-                .background(palette.sidebar_bg),
+                .background(rgba(th.c.sidebar.alpha(0.0))),
         )
-        .width(WIDTH)
+        .width(th.s.panel)
+        .height(height)
+        .pad_xy(12.0, 18.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessions_group_by_how_long_ago_they_were_active() {
+        let now = 10.0 * DAY;
+        assert_eq!(group(Some(now - 60.0), now), "Today");
+        assert_eq!(group(Some(now - 1.5 * DAY), now), "Yesterday");
+        assert_eq!(group(Some(now - 3.0 * DAY), now), "This week");
+        assert_eq!(group(Some(now - 30.0 * DAY), now), "Older");
+        assert_eq!(group(None, now), "Older");
+    }
 }

@@ -13,10 +13,19 @@ use serde_json::{json, Value};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     NewChat,
-    Open { stored_id: String },
-    Submit { text: String },
-    Respond { id: String, result: Value },
+    Open {
+        stored_id: String,
+    },
+    Submit {
+        text: String,
+    },
+    Respond {
+        id: String,
+        result: Value,
+    },
     Interrupt,
+    /// Try first-run setup again after it failed.
+    RetrySetup,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +47,10 @@ pub struct Ask {
 /// What the UI is told.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// A line of first-run setup progress (installing Hermes, starting it).
+    Setup(String),
+    /// First-run setup failed; the app waits for [`Command::RetrySetup`].
+    SetupFailed(String),
     Connected,
     Disconnected(String),
     Opened {
@@ -130,6 +143,7 @@ impl Protocol {
                 self.queued.clear();
                 Vec::new()
             }
+            Command::RetrySetup => Vec::new(),
             Command::Open { stored_id } => {
                 self.live = None;
                 self.stored = Some(stored_id.clone());

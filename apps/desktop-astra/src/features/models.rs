@@ -1,93 +1,110 @@
-//! Pick the main model from the providers the backend has configured.
+//! Models: pick the main model from the providers the backend has configured.
 
 use astra::prelude::*;
 
 use crate::app::AppState;
-use crate::features::area_heading;
-use crate::theme::Palette;
+use crate::design::Theme;
+use crate::shell::nav::Destination;
+use crate::ui::{btn, card, hairline, page_header, rgba, Variant};
 
 pub const AREA_LABEL: &str = "Models";
 
 #[must_use]
-pub fn view(state: AppState, width: f32, height: f32, palette: Palette) -> impl View {
+pub fn view(state: AppState, frame: (f32, f32), th: Theme) -> impl View {
+    let (width, height) = frame;
+    let column = (width - 2.0 * th.s.page_inset).min(th.s.page);
     let catalog = state.catalog.get();
-    let mut column = VStack::new(4.0);
-    let mut rows = 0;
+    let mut page = VStack::new(th.s.rhythm).push(page_header(
+        AREA_LABEL,
+        "The model new chats use. Choosing one starts a new chat with it.",
+        column,
+        th,
+    ));
+    if catalog.providers.is_empty() {
+        page = page.push(card(
+            VStack::new(12.0)
+                .push(
+                    text("No providers yet")
+                        .font_size(th.t.body)
+                        .medium()
+                        .foreground(rgba(th.c.text)),
+                )
+                .push(
+                    text("Run a model on this machine, or add a provider in Hermes settings.")
+                        .font_size(th.t.meta)
+                        .foreground(rgba(th.c.text_tertiary)),
+                )
+                .push(btn(
+                    "Set up a local model",
+                    Variant::Primary,
+                    th,
+                    move || {
+                        state.destination.set(Destination::LocalModels);
+                    },
+                ))
+                .pad_xy(0.0, 16.0),
+            column,
+            th,
+        ));
+    }
     for provider in &catalog.providers {
-        rows += 1;
         let count = match provider.models.len() {
             1 => "1 model".to_owned(),
             n => format!("{n} models"),
         };
-        column = column.push(
+        page = page.push(
             HStack::new(8.0)
                 .push(
                     text(provider.name.clone())
-                        .font_size(13.0)
+                        .font_size(th.t.section)
                         .semibold()
-                        .foreground(palette.text),
+                        .foreground(rgba(th.c.text_secondary)),
                 )
-                .push(text(count).font_size(12.0).foreground(palette.text_muted))
-                .align_items(CrossAlign::Center)
-                .height(30.0)
-                .pad_xy(4.0, 6.0),
+                .push(
+                    text(count)
+                        .font_size(th.t.meta)
+                        .foreground(rgba(th.c.text_quaternary)),
+                )
+                .align_items(CrossAlign::Center),
         );
-        for model in &provider.models {
-            rows += 1;
+        let mut rows = VStack::new(0.0);
+        for (index, model) in provider.models.iter().enumerate() {
+            if index > 0 {
+                rows = rows.push(hairline(column - 32.0, th));
+            }
             let selected = catalog.provider == provider.slug && &catalog.model == model;
             let (slug, name) = (provider.slug.clone(), model.clone());
-            let id = format!("{slug}/{name}");
-            let mut row = HStack::new(10.0).push(text(model.clone()).font_size(14.0).foreground(
-                if selected {
-                    palette.accent
-                } else {
-                    palette.text
-                },
-            ));
-            if selected {
-                row = row
-                    .push(spacer())
-                    .push(icon("check", 14.0).foreground(palette.accent));
-            }
-            column = column.push(
-                row.align_items(CrossAlign::Center)
-                    .width(width - 24.0)
-                    .height(36.0)
-                    .pad_xy(12.0, 8.0)
-                    .rounded(8.0)
-                    .background(if selected {
-                        palette.selected_bg
+            let mut row =
+                HStack::new(10.0).push(text(model.clone()).font_size(th.t.body).foreground(rgba(
+                    if selected {
+                        th.c.text
                     } else {
-                        palette.surface_bg
-                    })
-                    .border(
-                        1.0,
-                        if selected {
-                            palette.accent
-                        } else {
-                            palette.border
-                        },
-                    )
+                        th.c.text_secondary
+                    },
+                )));
+            row = row.push(spacer());
+            if selected {
+                row = row.push(icon("check", 16.0).foreground(rgba(th.c.brand_ink)));
+            }
+            rows = rows.push(
+                row.align_items(CrossAlign::Center)
+                    .width(column - 32.0)
+                    .height(44.0)
                     .selected(selected)
                     .role(SemanticsRoleTag::ListItem)
-                    .a11y_label(id)
+                    .a11y_label(format!("{slug}/{name}"))
                     .on_click(move || state.choose_model(slug.clone(), name.clone())),
             );
         }
+        page = page.push(card(rows, column, th));
     }
-    let hint = if catalog.providers.is_empty() {
-        "No providers are configured. Run `hermes model` in a terminal, or use Local Models."
-            .to_owned()
-    } else {
-        "Choosing a model starts a new chat with it.".to_owned()
-    };
-    let list_height = (height - 100.0).max(160.0);
-    VStack::new(12.0)
-        .push(area_heading(AREA_LABEL, &hint, palette))
+    scroll_view(width, height, height)
         .push(
-            // Measured from layout; `rows` only sets a floor for the first frame.
-            scroll_view(width, list_height, (rows as f32 * 40.0).max(list_height))
-                .push(column.pad(4.0))
-                .scroll_id("models.list"),
+            HStack::new(0.0)
+                .push(page.width(column).pad_xy(0.0, th.s.page_top))
+                .width(width)
+                .justify_content(MainJustify::Center),
         )
+        .scroll_id("models.list")
+        .background(rgba(th.c.stage.alpha(0.0)))
 }

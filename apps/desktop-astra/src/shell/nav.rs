@@ -33,25 +33,25 @@ impl Destination {
         }
     }
 
+    /// The short caption under the rail icon.
+    #[must_use]
+    pub const fn caption(self) -> &'static str {
+        match self {
+            Destination::Chat => "Chat",
+            Destination::Models => "Models",
+            Destination::LocalModels => "Local",
+            Destination::Settings => "Settings",
+        }
+    }
+
     /// The sidebar icon (an astra SDF icon name).
     #[must_use]
     pub const fn icon(self) -> &'static str {
         match self {
-            Destination::Chat => "sparkles",
+            Destination::Chat => "message",
             Destination::Models => "layers",
-            Destination::LocalModels => "download",
+            Destination::LocalModels => "cpu",
             Destination::Settings => "settings",
-        }
-    }
-
-    /// The menu shortcut that opens it, as shown in the sidebar.
-    #[must_use]
-    pub const fn shortcut(self) -> &'static str {
-        match self {
-            Destination::Chat => "⌘1",
-            Destination::Models => "⌘2",
-            Destination::LocalModels => "⌘3",
-            Destination::Settings => "⌘4",
         }
     }
 

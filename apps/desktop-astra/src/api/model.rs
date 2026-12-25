@@ -17,6 +17,8 @@ pub struct SessionSummary {
     pub preview: Option<String>,
     #[serde(deserialize_with = "nullable")]
     pub message_count: u32,
+    /// Unix seconds of the last activity.
+    pub last_active: Option<f64>,
 }
 
 impl SessionSummary {
@@ -75,6 +77,8 @@ pub struct EngineInfo {
     pub installed: bool,
     /// How to install it when it can't.
     pub install_hint: Option<String>,
+    /// Hermes can install it for the person (no terminal).
+    pub can_install: bool,
     /// Loads one configured model at startup (uzu) instead of serving downloaded GGUFs.
     pub single_model: bool,
     /// The configured model of a single-model engine.
@@ -191,6 +195,7 @@ impl Job {
     pub fn headline(&self) -> String {
         let what = match self.kind.as_str() {
             "engine-switch" => "Switching engine",
+            "engine-install" => "Installing",
             "quickstart" => "Setting up",
             "runtime-install" => "Installing the runtime",
             "model-activate" => "Activating",

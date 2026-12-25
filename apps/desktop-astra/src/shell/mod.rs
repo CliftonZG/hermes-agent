@@ -1,21 +1,20 @@
-//! The application shell: the persistent chrome around the active feature view.
-//!
-//! Layout is a horizontal split — the fixed-width [`sidebar`] rail on the left, the active
-//! feature view filling the rest. The shell owns the navigation selection as a reactive signal;
-//! clicking a sidebar row updates it and the content area swaps to the matching feature view.
+//! The application shell, laid out like the Hermes desktop: the icon [`rail`] on the window
+//! canvas, an optional panel (the chat list), and the workspace frame, a rounded stage inset from
+//! the window edge that holds the active destination.
 
 pub mod nav;
-pub mod sidebar;
+pub mod rail;
 
 use astra::prelude::*;
+use astra::widgets::ViewNode;
 
+use crate::app::AppState;
+use crate::design::Theme;
 use crate::shell::nav::Destination;
-use crate::shell::sidebar::{sidebar, Status};
-use crate::theme::Palette;
+use crate::shell::rail::{rail, Status};
+use crate::ui::rgba;
 
-/// Map a sidebar action id back to its [`Destination`], or `None` if it is not a nav action.
-/// Reserved for deep-link / command-palette routing (action id → destination); the live sidebar
-/// navigates through `on_select` closures directly.
+/// Map a menu action id back to its [`Destination`], or `None` if it is not a nav action.
 #[allow(dead_code)]
 #[must_use]
 pub fn destination_for_action(action: &str) -> Option<Destination> {
@@ -24,35 +23,54 @@ pub fn destination_for_action(action: &str) -> Option<Destination> {
         .find(|d| d.action_id() == action)
 }
 
-/// Build the shell for a given `current` destination and `palette`, rendering `content` (the
-/// active feature view) in the content area. `on_select` fires when a sidebar row is clicked.
-///
-/// A pure function of its inputs so it is directly testable with `TestScene`; the live app wires
-/// the reactive selection signal into `on_select` in [`crate::app`].
+/// The inner size of the workspace frame for a window of `size`.
+#[must_use]
+pub fn frame_size(size: (f32, f32), with_panel: bool, th: Theme) -> (f32, f32) {
+    let panel = if with_panel { th.s.panel } else { 0.0 };
+    (
+        (size.0 - th.s.rail - panel - th.s.frame_inset).max(360.0),
+        (size.1 - 2.0 * th.s.frame_inset).max(320.0),
+    )
+}
+
 #[must_use]
 pub fn shell(
+    state: AppState,
     current: Destination,
-    palette: Palette,
+    th: Theme,
     status: &Status,
-    on_select: impl Fn(Destination) + 'static,
-    content: impl View,
+    panel: Option<ViewNode>,
+    content: ViewNode,
+    size: (f32, f32),
 ) -> impl View {
-    HStack::new(0.0)
-        .push(sidebar(current, palette, status, on_select))
-        .push(
-            container(content)
-                .fill_max_size()
-                .background(palette.surface_bg)
-                .pad(24.0),
-        )
-        .fill_max_size()
-        .background(palette.window_bg)
+    let (fw, fh) = frame_size(size, panel.is_some(), th);
+    let selected = state.destination;
+    let mut row = HStack::new(0.0).push(rail(
+        current,
+        th,
+        status,
+        move |picked| selected.set(picked),
+        move || state.toggle_theme(),
+    ));
+    if let Some(panel) = panel {
+        row = row.push(panel);
+    }
+    row.push(
+        container(content)
+            .size(fw, fh)
+            .rounded(th.r.frame)
+            .background(rgba(th.c.stage))
+            .border(1.0, rgba(th.c.hairline))
+            .shadow(24.0, rgba(th.c.shadow.alpha(th.c.shadow.0[3] * 0.5))),
+    )
+    .align_items(CrossAlign::Center)
+    .size(size.0, size.1)
+    .background(rgba(th.c.canvas))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astra::testing::TestScene;
 
     #[test]
     fn maps_every_nav_action_id_back_to_its_destination() {
@@ -63,30 +81,10 @@ mod tests {
     }
 
     #[test]
-    fn shell_renders_sidebar_and_content_together() {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        let picked: Rc<RefCell<Option<Destination>>> = Rc::new(RefCell::new(None));
-        let sink = Rc::clone(&picked);
-        let mut scene = TestScene::new(Constraints {
-            max_width: 1000.0,
-            max_height: 700.0,
-        });
-        let frame = scene.render(shell(
-            Destination::Chat,
-            Palette::dark(),
-            &Status::default(),
-            move |d| *sink.borrow_mut() = Some(d),
-            text("CONTENT-MARKER"),
-        ));
-        // The content view is present…
-        assert!(
-            frame.semantics.iter().any(|n| n.label == "CONTENT-MARKER"),
-            "content view should be mounted in the shell"
-        );
-        // …and the nav rows are live inside the shell.
-        assert!(scene.click_label_action(Destination::Settings.label()));
-        assert_eq!(*picked.borrow(), Some(Destination::Settings));
+    fn the_frame_fills_what_the_rail_and_panel_leave() {
+        let th = Theme::portal_dark();
+        let (w, h) = frame_size((1200.0, 800.0), true, th);
+        assert_eq!(w, 1200.0 - th.s.rail - th.s.panel - th.s.frame_inset);
+        assert_eq!(h, 800.0 - 2.0 * th.s.frame_inset);
     }
 }

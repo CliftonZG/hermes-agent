@@ -21,6 +21,8 @@ pub enum Write {
         start: bool,
     },
     InstallRuntime,
+    /// Install a user-installed engine (mirai uzu) through the backend.
+    InstallEngine(String),
     Quickstart,
     Activate(String),
     /// Choose the engine; `model` for a single-model engine; `start` also starts the server.
@@ -43,6 +45,10 @@ impl Write {
                 json!({"action": if *start { "start" } else { "stop" }}),
             ),
             Write::InstallRuntime => ("/api/local-models/runtime/install", json!({})),
+            Write::InstallEngine(engine) => (
+                "/api/local-models/engine/install",
+                json!({"engine": engine}),
+            ),
             Write::Quickstart => ("/api/local-models/quickstart", json!({})),
             Write::Activate(id) => ("/api/local-models/activate", json!({"model_id": id})),
             Write::SetEngine {

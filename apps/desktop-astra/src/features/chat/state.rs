@@ -28,6 +28,8 @@ pub enum Connection {
     Starting,
     Up,
     Down(String),
+    /// First-run setup could not install or start Hermes.
+    SetupFailed(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,6 +42,10 @@ pub struct ChatState {
     pub busy: bool,
     /// What the agent is doing right now.
     pub activity: String,
+    /// The latest first-run setup lines, newest last.
+    pub setup: Vec<String>,
+    /// A message held until the local model server is up.
+    pub waiting_for_local: Option<String>,
 }
 
 impl ChatState {
@@ -59,8 +65,18 @@ impl ChatState {
 
     pub fn apply(&mut self, event: Event) {
         match event {
+            Event::Setup(line) => {
+                self.setup.push(line);
+                if self.setup.len() > 6 {
+                    self.setup.remove(0);
+                }
+            }
+            Event::SetupFailed(why) => {
+                self.connection = Connection::SetupFailed(why);
+            }
             Event::Connected => {
                 self.connection = Connection::Up;
+                self.setup.clear();
             }
             Event::Disconnected(why) => {
                 self.settle();

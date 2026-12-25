@@ -1,4 +1,4 @@
-//! Headless checks of what each pane shows and which requests its controls send.
+//! Headless checks of what each screen shows and which requests its controls send.
 
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver};
@@ -7,10 +7,13 @@ use astra::prelude::*;
 use astra::testing::{SceneSnapshot, TestScene};
 
 use crate::api::gateway::{Ask, Command, Event};
-use crate::api::model::{EngineInfo, LocalModelsStatus, ModelCatalog, Provider};
-use crate::api::rest::Write;
-use crate::app::{connect_outbox, root_view, AppState, Outbox};
+use crate::api::model::{EngineInfo, Job, LocalModelsStatus, ModelCatalog, Provider};
+use crate::api::rest::{Snapshot, Write};
+use crate::app::{connect_outbox, rail_status, root_view, AppState, Outbox};
+use crate::design::Mode;
 use crate::shell::nav::Destination;
+
+const SIZE: (f32, f32) = (1280.0, 820.0);
 
 struct Ui {
     state: AppState,
@@ -30,8 +33,8 @@ impl Ui {
         let state = AppState::new();
         state.destination.set(destination);
         let scene = TestScene::new(Constraints {
-            max_width: 1180.0,
-            max_height: 760.0,
+            max_width: SIZE.0,
+            max_height: SIZE.1,
         });
         Self {
             state,
@@ -41,10 +44,21 @@ impl Ui {
         }
     }
 
+    /// Connected, with a model, as most screens are.
+    fn connected(destination: Destination) -> Self {
+        let ui = Self::new(destination);
+        ui.state.apply_event(Event::Connected);
+        ui.state.catalog.set(Rc::new(ModelCatalog {
+            provider: "custom".into(),
+            model: "qwen".into(),
+            ..ModelCatalog::default()
+        }));
+        ui
+    }
+
     fn frame(&mut self) -> SceneSnapshot {
         let state = self.state;
-        self.scene
-            .render_with(move || root_view(state, (1180.0, 760.0)))
+        self.scene.render_with(move || root_view(state, SIZE))
     }
 
     fn click(&mut self, label: &str) {
@@ -54,11 +68,55 @@ impl Ui {
             "nothing to click for {label}"
         );
     }
+
+    fn shows(&mut self, needle: &str) -> bool {
+        self.frame()
+            .semantics
+            .iter()
+            .any(|n| n.label.contains(needle))
+    }
 }
+
+fn engines(uzu_installed: bool) -> Vec<EngineInfo> {
+    vec![
+        EngineInfo {
+            name: "llamacpp".into(),
+            label: "llama.cpp".into(),
+            installed: true,
+            can_install: true,
+            ..EngineInfo::default()
+        },
+        EngineInfo {
+            name: "uzu".into(),
+            label: "mirai uzu".into(),
+            installed: uzu_installed,
+            install_hint: (!uzu_installed).then(|| {
+                "The mirai uzu engine isn't installed yet. Choose Install to add it.".into()
+            }),
+            can_install: true,
+            single_model: true,
+            model: Some("trymirai/Qwen3.5-0.8B-M".into()),
+        },
+    ]
+}
+
+fn local(engine: &str, running: bool, uzu_installed: bool) -> LocalModelsStatus {
+    LocalModelsStatus {
+        enabled: true,
+        runtime_installed: true,
+        server_running: running,
+        engine: Some(engine.into()),
+        serving_engine: running.then(|| engine.into()),
+        available_engines: engines(uzu_installed),
+        ..LocalModelsStatus::default()
+    }
+}
+
+// ── chat ────────────────────────────────────────────────────────────────────────────────────
 
 #[test]
 fn send_submits_the_typed_text_and_becomes_stop() {
-    let mut ui = Ui::new(Destination::Chat);
+    let mut ui = Ui::connected(Destination::Chat);
     ui.frame();
     ui.scene
         .set_field_value(crate::features::chat::composer::FIELD, "hello");
@@ -75,7 +133,7 @@ fn send_submits_the_typed_text_and_becomes_stop() {
 
 #[test]
 fn an_approval_card_sends_the_chosen_answer() {
-    let mut ui = Ui::new(Destination::Chat);
+    let mut ui = Ui::connected(Destination::Chat);
     let result = serde_json::json!({"choice": "once"});
     ui.state.apply_event(Event::Ask(Ask {
         id: "srq-1".into(),
@@ -95,8 +153,241 @@ fn an_approval_card_sends_the_chosen_answer() {
 }
 
 #[test]
+fn a_starter_prompt_sends_itself_and_shows_the_working_row() {
+    let mut ui = Ui::connected(Destination::Chat);
+    let (_, prompt) = crate::features::chat::transcript::SUGGESTIONS[0];
+    ui.click(prompt);
+    assert_eq!(
+        ui.commands.try_recv(),
+        Ok(Command::Submit {
+            text: prompt.into()
+        })
+    );
+    assert!(ui.frame().get_by_label("Sending…").is_some());
+    ui.state.apply_event(Event::ReplyStarted);
+    assert!(ui.frame().get_by_label("Thinking…").is_some());
+    ui.state.apply_event(Event::Delta("Sure".into()));
+    assert!(ui.frame().get_by_label("Thinking…").is_none());
+}
+
+#[test]
+fn with_no_model_one_click_sets_up_a_local_model() {
+    let mut ui = Ui::new(Destination::Chat);
+    ui.state.apply_event(Event::Connected);
+    ui.click("Set up automatically");
+    assert_eq!(ui.writes.try_recv(), Ok(Write::Quickstart));
+    assert_eq!(ui.state.destination.get(), Destination::LocalModels);
+}
+
+#[test]
+fn the_model_chip_opens_the_model_picker() {
+    let mut ui = Ui::connected(Destination::Chat);
+    ui.click("Model: qwen");
+    assert_eq!(ui.state.destination.get(), Destination::Models);
+}
+
+#[test]
+fn a_long_reply_scrolls_to_its_last_line() {
+    let mut ui = Ui::connected(Destination::Chat);
+    ui.state.send("hi");
+    let long: String = (0..120)
+        .map(|i| format!("Line {i} of a long answer.\n\n"))
+        .collect();
+    ui.state.apply_event(Event::Delta(long));
+    ui.frame();
+    ui.frame();
+    let (_, y) = ui.scene.host.app().scroll_offset(crate::app::TRANSCRIPT);
+    assert!(
+        y > 2_000.0,
+        "the transcript should follow the reply to its end, at {y}"
+    );
+}
+
+// ── the local model starts itself ───────────────────────────────────────────────────────────
+
+fn local_default(ui: &Ui) {
+    ui.state.catalog.set(Rc::new(ModelCatalog {
+        provider: "llamacpp".into(),
+        model: "Qwen3-4B".into(),
+        ..ModelCatalog::default()
+    }));
+}
+
+#[test]
+fn a_message_to_a_stopped_local_model_starts_it_and_sends_once_it_is_up() {
+    let ui = Ui::connected(Destination::Chat);
+    local_default(&ui);
+    ui.state.warm_done();
+    ui.state.apply_snapshot(Snapshot {
+        local: Some(local("llamacpp", false, false)),
+        ..Snapshot::default()
+    });
+    ui.state.send("hello");
+    assert_eq!(ui.writes.try_recv(), Ok(Write::Server { start: true }));
+    assert!(
+        ui.commands.try_recv().is_err(),
+        "held until the server runs"
+    );
+    assert_eq!(ui.state.chat.get().activity, "Starting the local model…");
+
+    ui.state.apply_snapshot(Snapshot {
+        local: Some(local("llamacpp", true, false)),
+        ..Snapshot::default()
+    });
+    assert_eq!(
+        ui.commands.try_recv(),
+        Ok(Command::Submit {
+            text: "hello".into()
+        })
+    );
+}
+
+#[test]
+fn a_local_default_warms_up_at_launch_once() {
+    let ui = Ui::connected(Destination::Chat);
+    local_default(&ui);
+    let stopped = || Snapshot {
+        local: Some(local("uzu", false, true)),
+        ..Snapshot::default()
+    };
+    ui.state.apply_snapshot(stopped());
+    assert_eq!(
+        ui.writes.try_recv(),
+        Ok(Write::SetEngine {
+            engine: "uzu".into(),
+            model: Some("trymirai/Qwen3.5-0.8B-M".into()),
+            start: true
+        })
+    );
+    ui.state.apply_snapshot(stopped());
+    assert!(ui.writes.try_recv().is_err(), "only once");
+}
+
+// ── local models ────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn local_models_controls_send_backend_writes() {
+    let mut ui = Ui::connected(Destination::LocalModels);
+    ui.state
+        .local
+        .set(Some(Rc::new(local("llamacpp", false, true))));
+    ui.click("Start server");
+    assert_eq!(ui.writes.try_recv(), Ok(Write::Server { start: true }));
+    ui.click("llama.cpp");
+    assert_eq!(
+        ui.writes.try_recv(),
+        Ok(Write::SetEngine {
+            engine: "llamacpp".into(),
+            model: None,
+            start: false
+        })
+    );
+}
+
+#[test]
+fn choosing_uzu_sends_its_model_and_restarts_a_running_server() {
+    let mut ui = Ui::connected(Destination::LocalModels);
+    ui.state
+        .local
+        .set(Some(Rc::new(local("llamacpp", true, true))));
+    ui.click("mirai uzu");
+    assert_eq!(
+        ui.writes.try_recv(),
+        Ok(Write::SetEngine {
+            engine: "uzu".into(),
+            model: Some("trymirai/Qwen3.5-0.8B-M".into()),
+            start: true
+        })
+    );
+}
+
+#[test]
+fn a_typed_model_starts_uzu_with_that_model() {
+    let mut ui = Ui::connected(Destination::LocalModels);
+    ui.state.local.set(Some(Rc::new(local("uzu", false, true))));
+    ui.frame();
+    ui.scene.set_field_value(
+        crate::features::local_models::ENGINE_MODEL_FIELD,
+        "trymirai/Llama-3.2-1B-Instruct",
+    );
+    ui.click("Start mirai uzu");
+    assert_eq!(
+        ui.writes.try_recv(),
+        Ok(Write::SetEngine {
+            engine: "uzu".into(),
+            model: Some("trymirai/Llama-3.2-1B-Instruct".into()),
+            start: true
+        })
+    );
+}
+
+#[test]
+fn a_missing_uzu_is_installed_from_the_app() {
+    let mut ui = Ui::connected(Destination::LocalModels);
+    ui.state
+        .local
+        .set(Some(Rc::new(local("uzu", false, false))));
+    assert!(ui.shows("Engine not installed"));
+    assert!(!ui.scene.click_label_action("Start server"));
+    ui.click("Install mirai uzu");
+    assert_eq!(ui.writes.try_recv(), Ok(Write::InstallEngine("uzu".into())));
+}
+
+#[test]
+fn a_server_still_on_the_old_engine_says_a_restart_is_needed() {
+    let mut ui = Ui::connected(Destination::LocalModels);
+    ui.state.local.set(Some(Rc::new(LocalModelsStatus {
+        server_running: true,
+        engine: Some("uzu".into()),
+        serving_engine: Some("llamacpp".into()),
+        available_engines: engines(true),
+        ..LocalModelsStatus::default()
+    })));
+    assert!(ui.shows("still running llama.cpp"));
+}
+
+#[test]
+fn jobs_show_their_progress_and_failures() {
+    let mut ui = Ui::connected(Destination::LocalModels);
+    ui.state.local.set(Some(Rc::new(local("uzu", false, true))));
+    ui.state.jobs.set(Rc::new(vec![
+        Job {
+            kind: "engine-install".into(),
+            target: "mirai uzu".into(),
+            status: "running".into(),
+            detail: "Downloading mirai".into(),
+            percent: Some(30.0),
+            ..Job::default()
+        },
+        Job {
+            kind: "quickstart".into(),
+            status: "error".into(),
+            error: Some("disk full".into()),
+            ..Job::default()
+        },
+    ]));
+    assert!(ui.shows("Installing: mirai uzu — Downloading mirai"));
+    assert!(ui.shows("Setting up — disk full"));
+}
+
+#[test]
+fn the_rail_status_names_the_engine_that_is_serving() {
+    let ui = Ui::connected(Destination::Chat);
+    ui.state.local.set(Some(Rc::new(LocalModelsStatus {
+        server_running: true,
+        engine: Some("uzu".into()),
+        serving_engine: Some("uzu".into()),
+        available_engines: engines(true),
+        ..LocalModelsStatus::default()
+    })));
+    assert_eq!(rail_status(ui.state).label, "mirai uzu running");
+}
+
+// ── models ──────────────────────────────────────────────────────────────────────────────────
+
+#[test]
 fn choosing_a_model_saves_it_and_starts_a_new_chat() {
-    let mut ui = Ui::new(Destination::Models);
+    let mut ui = Ui::connected(Destination::Models);
     ui.state.catalog.set(Rc::new(ModelCatalog {
         providers: vec![Provider {
             slug: "p".into(),
@@ -117,190 +408,48 @@ fn choosing_a_model_saves_it_and_starts_a_new_chat() {
     assert_eq!(ui.state.destination.get(), Destination::Models);
 }
 
-fn engines(uzu_installed: bool) -> Vec<EngineInfo> {
-    vec![
-        EngineInfo {
-            name: "llamacpp".into(),
-            label: "llama.cpp".into(),
-            installed: true,
-            ..EngineInfo::default()
-        },
-        EngineInfo {
-            name: "uzu".into(),
-            label: "mirai uzu".into(),
-            installed: uzu_installed,
-            install_hint: (!uzu_installed)
-                .then(|| "Install it with `brew install --cask mirai`.".into()),
-            single_model: true,
-            model: Some("trymirai/Qwen3.5-0.8B-M".into()),
-        },
-    ]
-}
-
-fn local(engine: &str, running: bool, uzu_installed: bool) -> Option<Rc<LocalModelsStatus>> {
-    Some(Rc::new(LocalModelsStatus {
-        runtime_installed: true,
-        server_running: running,
-        engine: Some(engine.into()),
-        serving_engine: running.then(|| engine.into()),
-        available_engines: engines(uzu_installed),
-        ..LocalModelsStatus::default()
-    }))
-}
+// ── settings ────────────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn local_models_controls_send_backend_writes() {
-    let mut ui = Ui::new(Destination::LocalModels);
-    ui.state.local.set(local("llamacpp", false, true));
-    ui.click("Start server");
-    assert_eq!(ui.writes.try_recv(), Ok(Write::Server { start: true }));
-    ui.click("llama.cpp");
-    assert_eq!(
-        ui.writes.try_recv(),
-        Ok(Write::SetEngine {
-            engine: "llamacpp".into(),
-            model: None,
-            start: false
-        })
+fn appearance_switches_mode_design_system_and_accent() {
+    let mut ui = Ui::connected(Destination::Settings);
+    ui.click("Light");
+    assert_eq!(ui.state.mode(), Mode::Light);
+    ui.click("Accent violet");
+    assert_eq!(ui.state.appearance.get().prefs.accent, "violet");
+    let violet = ui.state.theme().c.brand;
+    ui.click("Classic");
+    assert_eq!(ui.state.appearance.get().system().name, "classic");
+    assert_ne!(
+        ui.state.theme().c.brand,
+        violet,
+        "the accent resets with the system"
     );
+    assert!(ui.shows("fonts apply the next time Hermes starts"));
 }
 
 #[test]
-fn choosing_uzu_sends_its_configured_model_and_restarts_a_running_server() {
-    let mut ui = Ui::new(Destination::LocalModels);
-    ui.state.local.set(local("llamacpp", true, true));
-    ui.click("mirai uzu");
-    assert_eq!(
-        ui.writes.try_recv(),
-        Ok(Write::SetEngine {
-            engine: "uzu".into(),
-            model: Some("trymirai/Qwen3.5-0.8B-M".into()),
-            start: true
-        })
-    );
+fn the_rail_switches_mode() {
+    let mut ui = Ui::connected(Destination::Chat);
+    ui.click("Switch to light mode");
+    assert_eq!(ui.state.mode(), Mode::Light);
 }
 
-#[test]
-fn a_typed_model_starts_uzu_with_that_model() {
-    let mut ui = Ui::new(Destination::LocalModels);
-    ui.state.local.set(local("uzu", false, true));
-    ui.frame();
-    ui.scene.set_field_value(
-        crate::features::local_models::ENGINE_MODEL_FIELD,
-        "trymirai/Llama-3.2-1B-Instruct",
-    );
-    ui.click("Start mirai uzu");
-    assert_eq!(
-        ui.writes.try_recv(),
-        Ok(Write::SetEngine {
-            engine: "uzu".into(),
-            model: Some("trymirai/Llama-3.2-1B-Instruct".into()),
-            start: true
-        })
-    );
-}
+// ── first launch ────────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn a_missing_uzu_explains_how_to_install_it_and_offers_no_start() {
-    let mut ui = Ui::new(Destination::LocalModels);
-    ui.state.local.set(local("uzu", false, false));
-    let frame = ui.frame();
-    let labels: Vec<_> = frame.semantics.iter().map(|n| n.label.as_str()).collect();
-    assert!(
-        labels.iter().any(|l| l.contains("Engine not installed")),
-        "{labels:?}"
-    );
-    assert!(!ui.scene.click_label_action("Start server"));
-    assert!(!ui.scene.click_label_action("Start mirai uzu"));
-}
-
-#[test]
-fn a_server_still_on_the_old_engine_says_a_restart_is_needed() {
-    let mut ui = Ui::new(Destination::LocalModels);
-    ui.state.local.set(Some(Rc::new(LocalModelsStatus {
-        server_running: true,
-        engine: Some("uzu".into()),
-        serving_engine: Some("llamacpp".into()),
-        available_engines: engines(true),
-        ..LocalModelsStatus::default()
-    })));
-    let frame = ui.frame();
-    assert!(frame
-        .semantics
-        .iter()
-        .any(|n| n.label.contains("still running llama.cpp")));
-}
-
-#[test]
-fn the_sidebar_names_the_engine_that_is_serving() {
-    let ui = Ui::new(Destination::Chat);
-    ui.state.apply_event(Event::Connected);
-    ui.state.local.set(Some(Rc::new(LocalModelsStatus {
-        server_running: true,
-        engine: Some("uzu".into()),
-        serving_engine: Some("uzu".into()),
-        serving_model: Some("trymirai/Qwen3.5-0.8B-M".into()),
-        available_engines: engines(true),
-        ..LocalModelsStatus::default()
-    })));
-    let status = crate::app::sidebar_status(ui.state);
-    assert_eq!(status.headline, "mirai uzu running");
-    assert_eq!(status.detail, "trymirai/Qwen3.5-0.8B-M");
-}
-
-#[test]
-fn a_starter_prompt_sends_itself() {
+fn first_launch_shows_setup_progress_and_retries_a_failure() {
     let mut ui = Ui::new(Destination::Chat);
+    ui.state.apply_event(Event::Setup(
+        "Downloading uv for aarch64-apple-darwin".into(),
+    ));
+    assert!(ui.shows("Setting up Hermes"));
+    ui.state.apply_event(Event::SetupFailed(
+        "installing Hermes failed: offline".into(),
+    ));
+    assert!(ui.shows("installing Hermes failed: offline"));
+    ui.click("Try again");
+    assert_eq!(ui.commands.try_recv(), Ok(Command::RetrySetup));
     ui.state.apply_event(Event::Connected);
-    ui.state.catalog.set(Rc::new(ModelCatalog {
-        model: "qwen".into(),
-        ..ModelCatalog::default()
-    }));
-    let prompt = crate::features::chat::transcript::SUGGESTIONS[0];
-    ui.click(prompt);
-    assert_eq!(
-        ui.commands.try_recv(),
-        Ok(Command::Submit {
-            text: prompt.into()
-        })
-    );
-    // The reply is pending: the typing indicator shows what the agent is doing until text streams.
-    assert!(ui.frame().get_by_label("Sending…").is_some());
-    ui.state.apply_event(Event::ReplyStarted);
-    assert!(ui.frame().get_by_label("Thinking…").is_some());
-    ui.state.apply_event(Event::Delta("Sure".into()));
-    assert!(ui.frame().get_by_label("Thinking…").is_none());
-}
-
-#[test]
-fn with_no_model_the_empty_chat_leads_to_local_setup() {
-    let mut ui = Ui::new(Destination::Chat);
-    ui.state.apply_event(Event::Connected);
-    ui.click("Set up a local model");
-    assert_eq!(ui.state.destination.get(), Destination::LocalModels);
-}
-
-#[test]
-fn a_long_reply_scrolls_to_its_last_line() {
-    let mut ui = Ui::new(Destination::Chat);
-    ui.state.apply_event(Event::Connected);
-    ui.state.send("hi");
-    let long: String = (0..120)
-        .map(|i| format!("Line {i} of a long answer.\n\n"))
-        .collect();
-    ui.state.apply_event(Event::Delta(long));
-    ui.frame();
-    ui.frame();
-    let (_, y) = ui.scene.host.app().scroll_offset(crate::app::TRANSCRIPT);
-    assert!(
-        y > 2_000.0,
-        "the transcript should follow the reply to its end, at {y}"
-    );
-}
-
-#[test]
-fn settings_switch_toggles_the_theme() {
-    let mut ui = Ui::new(Destination::Settings);
-    ui.click("Dark theme");
-    assert_eq!(ui.state.mode.get(), crate::theme::Mode::Light);
+    assert!(!ui.shows("Setting up Hermes"));
 }

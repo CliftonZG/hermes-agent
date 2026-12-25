@@ -5,54 +5,60 @@ A native Rust desktop for Hermes. It needs `astra-ui` (`main`) checked out next 
 ## Run
 
 ```sh
-# once, at the repository root: the backend this app starts
-uv venv -p 3.14 .venv && VIRTUAL_ENV=.venv uv pip install -e ".[web]"
-
 cd apps/desktop-astra && cargo run --release
 ```
 
-The app runs `hermes serve` itself (from `HERMES_BIN`, `.venv/`, `PATH`, or `~/.local/bin`) and stops
-it on exit. To attach to a running backend instead, set `HERMES_API=host:port` and `HERMES_API_KEY`.
+That is the only command. On first launch the app sets itself up and shows its progress:
+
+1. It looks for `hermes` (`HERMES_BIN`, `<repo>/.venv`, `PATH`, `~/.local/bin`).
+2. If there is none, it installs one from this checkout with `uv sync --extra web --frozen`
+   (uv downloads Python 3.14). If `uv` is missing it downloads the official release into
+   `~/.hermes/desktop/bin`. This happens once.
+3. It runs `hermes serve` on a free port and stops it on exit.
+
+If a step fails, the setup screen says why and offers **Try again**. To attach to a running
+backend instead, set `HERMES_API=host:port` and `HERMES_API_KEY`.
+
+## Local models without a terminal
+
+- With no model configured, the empty chat offers **Set up automatically**: Hermes installs the
+  llama.cpp runtime, downloads a model that fits the machine and makes it the default.
+- A local default model is started at launch, and a message sent while it is stopped starts it
+  and is sent as soon as it is up.
+- **mirai uzu** (Apple Silicon): Local Models › Inference engine › **Install mirai uzu** runs
+  `brew install --cask mirai` as a job (Homebrew is required), then **Start mirai uzu** with a
+  Mirai model (default `trymirai/Qwen3.5-0.8B-M`; the first start downloads it).
+
+## Design
+
+The look comes from a design system (`src/design/`, see its `README.md`). The default is the
+Electron desktop's Hermes Portal language: icon rail, chat list panel, rounded workspace frame,
+Oswald titles over Mona Sans, navy layers and one brand blue, with eight accents. Classic is the
+second built-in. More load from JSON files in `~/.hermes/desktop/design-systems/`. Settings ›
+Appearance switches system, dark/light and accent.
 
 ## Works against the real backend
 
-- Chat with streamed replies, basic Markdown (headings, lists, quotes, code blocks), a typing
-  indicator, stop, saved conversations, approval and single-question prompts.
+- Chat with streamed replies, Markdown (headings, lists, quotes, code), a working row, stop,
+  conversations grouped by recency, approval and single-question prompts.
 - Model picker (`/api/model/options`, `/api/model/set`).
-- Local models: status, jobs with progress, install, quickstart, start/stop, activate, and the
-  inference engine: llama.cpp or mirai uzu.
-- Dark/light theme; ⌘N new chat, ⌘1–4 panes, ⌘T theme (macOS menu).
-
-## Local engines
-
-Local Models lists every registered engine with whether it is installed here. Choosing one saves
-it and restarts a running server on it. mirai uzu (Apple Silicon only) is user-installed:
-
-```sh
-brew install --cask mirai
-```
-
-Select **mirai uzu**, type a Mirai model (default `trymirai/Qwen3.5-0.8B-M`) and press
-**Start mirai uzu**. The first start downloads the model, which the Activity card shows. The model
-becomes the default for new chats under the Local provider. `HERMES_MIRAI_BIN` overrides where
-`mirai` is found.
+- Local models: status, jobs with progress, install, quickstart, start/stop, activate, engine
+  choice and install.
+- ⌘N new chat, ⌘1–4 destinations, ⌘T theme (macOS menu).
 
 ## Not ported
 
-Attachments, tool output cards, inline bold/code styling, sudo/secret/vault prompts,
-multi-question clarify, profiles, onboarding, most settings, cron, skills, messaging, tray, deep
-links, updater.
+Attachments, tool output cards, inline bold/code styling, provider setup (API keys),
+sudo/secret/vault prompts, multi-question clarify, profiles, most settings, cron, skills,
+messaging, tray, deep links, updater.
 
 ## Tests
 
-`cargo test` is headless. The live tests drive the UI against a real backend:
+`cargo test` is headless (56 tests). Ignored tests need the network or a backend:
 
 ```sh
-# chat with whatever model the profile has configured
-HERMES_BIN=/path/to/hermes cargo test chats_with_a_real -- --ignored --nocapture
-# switch to uzu from the pane and chat through it (a fake mirai works off macOS)
-HERMES_BIN=… HERMES_MIRAI_BIN=/path/to/mirai cargo test switches_to_uzu -- --ignored --nocapture
+cargo test first_launch -- --ignored --nocapture        # installs Hermes into the checkout
+cargo test chats_with_a_real -- --ignored --nocapture    # chat with the configured model
+HERMES_MIRAI_BIN=/path/to/mirai cargo test switches_to_uzu -- --ignored --nocapture
+cargo test screenshots -- --ignored                      # renders screenshots/*.png on the CPU
 ```
-
-`cargo test screenshots -- --ignored` renders the main screens to `screenshots/*.png` on the CPU.
-Icons are GPU-only, so they are missing from those images.

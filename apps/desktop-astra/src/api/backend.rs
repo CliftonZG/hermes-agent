@@ -4,7 +4,6 @@
 //! `hermes serve` itself on a free port, the way the Electron desktop does, and stops it on exit.
 
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -33,44 +32,25 @@ fn ready_port(line: &str) -> Option<u16> {
     line.split_once("_READY port=")?.1.trim().parse().ok()
 }
 
-/// The `hermes` to run: `HERMES_BIN`, then a venv in this checkout, then `PATH`, then `~/.local/bin`.
-fn hermes_binary() -> PathBuf {
-    if let Some(bin) = std::env::var_os("HERMES_BIN") {
-        return bin.into();
-    }
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let local = [".venv/bin/hermes", "venv/bin/hermes"]
-        .iter()
-        .map(|p| repo.join(p))
-        .find(|p| p.is_file());
-    let on_path = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("hermes"))
-            .find(|p| p.is_file())
-    });
-    let home = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".local/bin/hermes"))
-        .filter(|p| p.is_file());
-    local
-        .or(on_path)
-        .or(home)
-        .unwrap_or_else(|| "hermes".into())
-}
-
 fn random_token() -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Attach to `HERMES_API`, or start `hermes serve` and wait until it is listening. Blocks.
-pub fn connect_or_launch(process: &BackendProcess) -> Result<Endpoint, String> {
+/// Attach to `HERMES_API`, or start `hermes serve` (installing Hermes first when it is missing)
+/// and wait until it is listening. Blocks; `progress` narrates each step.
+pub fn connect_or_launch(
+    process: &BackendProcess,
+    progress: &dyn Fn(String),
+) -> Result<Endpoint, String> {
     if let Ok(authority) = std::env::var("HERMES_API") {
         let token = std::env::var("HERMES_API_KEY")
             .map_err(|_| "HERMES_API is set, so HERMES_API_KEY must be too".to_string())?;
         return Ok(Endpoint { authority, token });
     }
-    let bin = hermes_binary();
+    let bin = crate::api::setup::ensure_hermes(progress)?;
+    progress("Starting Hermes".into());
     let token = random_token().map_err(|e| format!("could not create a session token: {e}"))?;
     let mut child = Command::new(&bin)
         .args(["serve", "--host", "127.0.0.1", "--port", "0"])
@@ -80,7 +60,7 @@ pub fn connect_or_launch(process: &BackendProcess) -> Result<Endpoint, String> {
         .spawn()
         .map_err(|e| {
             format!(
-                "could not run `{}`: {e}. Install Hermes or set HERMES_BIN.",
+                "could not run `{}`: {e}. Set HERMES_BIN to a working hermes.",
                 bin.display()
             )
         })?;

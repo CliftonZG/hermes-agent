@@ -14,12 +14,12 @@ use astra::widgets::{request_scroll_offset, View, ViewNode};
 use crate::api::gateway::{Command, Event};
 use crate::api::model::{Job, LocalModelsStatus, ModelCatalog, SessionSummary};
 use crate::api::rest::{Snapshot, Write};
+use crate::design::{self, DesignSystem, Mode, Prefs, Theme};
 use crate::features;
 use crate::features::chat::{ChatState, Connection, Message};
 use crate::shell::nav::Destination;
+use crate::shell::rail::Status;
 use crate::shell::shell;
-use crate::shell::sidebar::Status;
-use crate::theme::Mode;
 use crate::ui::Tone;
 
 /// Channels to the background threads.
@@ -56,10 +56,64 @@ pub fn write(write: Write) {
 /// Scroll id of the transcript, so new output can be followed.
 pub const TRANSCRIPT: &str = "chat.transcript";
 
+/// Provider slugs that mean the managed local runtime.
+const LOCAL_PROVIDERS: [&str; 3] = ["llamacpp", "llama.cpp", "llama-cpp"];
+
+/// The design systems on offer and the person's appearance choices.
+#[derive(Debug, Clone)]
+pub struct Appearance {
+    pub systems: Vec<DesignSystem>,
+    /// JSON design systems that failed to load, with why.
+    pub problems: Vec<String>,
+    pub prefs: Prefs,
+    /// The design system whose fonts were bound at launch (fonts change on the next launch).
+    pub launched_with: String,
+}
+
+impl Appearance {
+    /// The built-ins only, with default choices: for tests and screenshots.
+    #[cfg(test)]
+    #[must_use]
+    pub fn builtin() -> Self {
+        Self {
+            systems: vec![design::portal::system(), design::classic::system()],
+            problems: Vec::new(),
+            prefs: Prefs::default(),
+            launched_with: "hermes-portal".into(),
+        }
+    }
+
+    /// Built-ins plus the user's JSON systems, and the saved choices.
+    #[must_use]
+    pub fn load() -> Self {
+        let (systems, problems) = design::load_all(&design::user_dir());
+        let prefs = Prefs::load();
+        Self {
+            launched_with: prefs.design_system.clone(),
+            systems,
+            problems,
+            prefs,
+        }
+    }
+
+    #[must_use]
+    pub fn system(&self) -> &DesignSystem {
+        self.systems
+            .iter()
+            .find(|s| s.name == self.prefs.design_system)
+            .unwrap_or(&self.systems[0])
+    }
+
+    #[must_use]
+    pub fn theme(&self) -> Theme {
+        self.system().theme(self.prefs.mode, &self.prefs.accent)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct AppState {
     pub destination: CxSignal<Destination>,
-    pub mode: CxSignal<Mode>,
+    pub appearance: CxSignal<Rc<Appearance>>,
     pub chat: CxSignal<Rc<ChatState>>,
     pub sessions: CxSignal<Rc<Vec<SessionSummary>>>,
     pub catalog: CxSignal<Rc<ModelCatalog>>,
@@ -67,21 +121,72 @@ pub struct AppState {
     pub jobs: CxSignal<Rc<Vec<Job>>>,
     /// The last REST failure, shown until the next successful refresh.
     pub notice: CxSignal<Option<String>>,
+    /// The local server was started once on launch for a local default model.
+    warmed: CxSignal<bool>,
 }
 
 impl AppState {
+    #[cfg(test)]
     #[must_use]
     pub fn new() -> Self {
+        Self::with_appearance(Appearance::builtin())
+    }
+
+    #[must_use]
+    pub fn with_appearance(appearance: Appearance) -> Self {
         Self {
             destination: signal(Destination::Chat),
-            mode: signal(Mode::Dark),
+            appearance: signal(Rc::new(appearance)),
             chat: signal(Rc::new(ChatState::default())),
             sessions: signal(Rc::default()),
             catalog: signal(Rc::default()),
             local: signal(None),
             jobs: signal(Rc::default()),
             notice: signal(None),
+            warmed: signal(false),
         }
+    }
+
+    /// Tests: skip the launch warm-up.
+    #[cfg(test)]
+    pub fn warm_done(self) {
+        self.warmed.set(true);
+    }
+
+    #[must_use]
+    pub fn theme(self) -> Theme {
+        self.appearance.get().theme()
+    }
+
+    #[must_use]
+    pub fn mode(self) -> Mode {
+        self.appearance.get().prefs.mode
+    }
+
+    fn update_prefs(self, change: impl FnOnce(&mut Prefs)) {
+        let mut appearance = (*self.appearance.get()).clone();
+        change(&mut appearance.prefs);
+        appearance.prefs.save_if_live();
+        self.appearance.set(Rc::new(appearance));
+    }
+
+    pub fn toggle_theme(self) {
+        self.update_prefs(|p| p.mode = p.mode.toggled());
+    }
+
+    pub fn set_mode(self, mode: Mode) {
+        self.update_prefs(|p| p.mode = mode);
+    }
+
+    pub fn set_design_system(self, name: String) {
+        self.update_prefs(|p| {
+            p.design_system = name;
+            p.accent.clear();
+        });
+    }
+
+    pub fn set_accent(self, name: String) {
+        self.update_prefs(|p| p.accent = name);
     }
 
     fn update_chat(self, change: impl FnOnce(&mut ChatState)) {
@@ -91,11 +196,12 @@ impl AppState {
         request_scroll_offset(TRANSCRIPT, 0.0, f32::MAX);
     }
 
-    pub fn toggle_theme(self) {
-        self.mode.set(match self.mode.get() {
-            Mode::Dark => Mode::Light,
-            Mode::Light => Mode::Dark,
+    pub fn retry_setup(self) {
+        self.update_chat(|chat| {
+            chat.connection = Connection::Starting;
+            chat.setup.clear();
         });
+        command(Command::RetrySetup);
     }
 
     pub fn new_chat(self) {
@@ -110,14 +216,45 @@ impl AppState {
     }
 
     pub fn open_session(self, stored_id: String) {
+        self.destination.set(Destination::Chat);
         self.update_chat(|chat| {
             chat.session = Some(stored_id.clone());
             chat.messages.clear();
             chat.ask = None;
             chat.busy = false;
+            chat.waiting_for_local = None;
             chat.activity = "Loading conversation…".into();
         });
         command(Command::Open { stored_id });
+    }
+
+    /// True when the main model runs on the managed local runtime.
+    #[must_use]
+    pub fn local_model_selected(self) -> bool {
+        LOCAL_PROVIDERS.contains(&self.catalog.get().provider.as_str())
+    }
+
+    /// Whether the local engine the config selects can be launched here.
+    fn local_engine_ready(local: &LocalModelsStatus) -> bool {
+        match local.selected_engine() {
+            Some(e) if e.single_model => e.installed,
+            _ => local.runtime_installed,
+        }
+    }
+
+    /// Start the local server on the configured engine.
+    pub fn start_local(self) {
+        let Some(local) = self.local.get() else {
+            return;
+        };
+        match local.selected_engine().filter(|e| e.single_model) {
+            Some(engine) => write(Write::SetEngine {
+                engine: engine.name.clone(),
+                model: engine.model.clone(),
+                start: true,
+            }),
+            None => write(Write::Server { start: true }),
+        }
     }
 
     pub fn send(self, text: &str) {
@@ -125,15 +262,43 @@ impl AppState {
         if text.is_empty() {
             return;
         }
+        // A local model whose server is down: start it and send once it is up, instead of
+        // letting the turn fail with "the local model server is turned off".
+        let local = self.local.get();
+        let start_first = self.local_model_selected()
+            && local
+                .as_deref()
+                .is_some_and(|l| !l.server_running && Self::local_engine_ready(l));
         self.update_chat(|chat| {
             chat.messages.push(Message::user(&text));
             chat.busy = true;
-            chat.activity = "Sending…".into();
+            chat.activity = if start_first {
+                "Starting the local model…".into()
+            } else {
+                "Sending…".into()
+            };
+            if start_first {
+                chat.waiting_for_local = Some(text.clone());
+            }
         });
-        command(Command::Submit { text });
+        if start_first {
+            if !self.jobs.get().iter().any(Job::is_active) {
+                self.start_local();
+            }
+        } else {
+            command(Command::Submit { text });
+        }
     }
 
     pub fn stop_reply(self) {
+        if self.chat.get().waiting_for_local.is_some() {
+            self.update_chat(|chat| {
+                chat.waiting_for_local = None;
+                chat.busy = false;
+                chat.activity.clear();
+            });
+            return;
+        }
         command(Command::Interrupt);
     }
 
@@ -170,34 +335,61 @@ impl AppState {
         if let Some(catalog) = snapshot.catalog {
             self.catalog.set(Rc::new(catalog));
         }
-        if let Some(local) = snapshot.local {
-            self.local.set(Some(Rc::new(local)));
-        }
         if let Some(jobs) = snapshot.jobs {
             self.jobs.set(Rc::new(jobs));
+        }
+        if let Some(local) = snapshot.local {
+            let running = local.server_running;
+            let ready = Self::local_engine_ready(&local);
+            let enabled = local.enabled;
+            self.local.set(Some(Rc::new(local)));
+            if running {
+                if let Some(text) = self.chat.get().waiting_for_local.clone() {
+                    self.update_chat(|chat| {
+                        chat.waiting_for_local = None;
+                        chat.activity = "Sending…".into();
+                    });
+                    command(Command::Submit { text });
+                }
+            } else if !self.warmed.get()
+                && enabled
+                && ready
+                && self.local_model_selected()
+                && !self.jobs.get().iter().any(Job::is_active)
+            {
+                // Warm the local model at launch so the first message doesn't wait for it.
+                self.warmed.set(true);
+                self.start_local();
+            }
         }
         self.notice.set(snapshot.notice);
     }
 }
 
-/// The sidebar's status block: backend first, then what the local runtime is doing.
+impl Prefs {
+    /// Saves outside tests, so a test never writes to the real Hermes home.
+    fn save_if_live(&self) {
+        if !cfg!(test) {
+            self.save();
+        }
+    }
+}
+
+/// The status line at the foot of the rail: backend first, then the local runtime.
 #[must_use]
-pub fn sidebar_status(state: AppState) -> Status {
+pub fn rail_status(state: AppState) -> Status {
     let chat = state.chat.get();
-    let model = state.catalog.get().model.clone();
     match &chat.connection {
         Connection::Starting => {
             return Status {
                 tone: Tone::Busy,
-                headline: "Starting backend…".into(),
-                detail: String::new(),
+                label: "Starting Hermes".into(),
             }
         }
-        Connection::Down(why) => {
+        Connection::SetupFailed(_) | Connection::Down(_) => {
             return Status {
                 tone: Tone::Bad,
-                headline: "Backend offline".into(),
-                detail: why.chars().take(80).collect(),
+                label: "Hermes is offline".into(),
             }
         }
         Connection::Up => {}
@@ -205,67 +397,56 @@ pub fn sidebar_status(state: AppState) -> Status {
     if let Some(job) = state.jobs.get().iter().find(|j| j.is_active()) {
         return Status {
             tone: Tone::Busy,
-            headline: job.headline(),
-            detail: job.detail.clone(),
+            label: job.headline(),
         };
     }
-    let local = state.local.get();
-    if let Some(local) = local.as_deref().filter(|l| l.server_running) {
+    if let Some(local) = state.local.get().filter(|l| l.server_running) {
         let engine = local.serving_engine_label().unwrap_or("Local server");
-        let served = local
-            .serving_model
-            .clone()
-            .or_else(|| local.active_model_id.clone())
-            .unwrap_or_default();
         return Status {
             tone: Tone::Good,
-            headline: format!("{engine} running"),
-            detail: served,
+            label: format!("{engine} running"),
         };
     }
     Status {
         tone: Tone::Good,
-        headline: "Connected".into(),
-        detail: if model.is_empty() {
-            "No model chosen".into()
-        } else {
-            model
-        },
+        label: "Connected".into(),
     }
 }
 
 /// The whole window, laid out for a `size` of logical pixels.
 #[must_use]
 pub fn root_view(state: AppState, size: (f32, f32)) -> impl View {
+    let th = state.theme();
+    let chat = state.chat.get();
+    // First launch: until the backend is up, the setup screen is the whole window.
+    let setting_up = matches!(chat.connection, Connection::SetupFailed(_))
+        || (chat.connection == Connection::Starting && !chat.setup.is_empty());
+    if setting_up {
+        return crate::ui::node(features::setup::view(state, size, th));
+    }
     let destination = state.destination.get();
-    let palette = state.mode.get().palette();
-    // The shell's sidebar and padding.
-    let width = (size.0 - crate::shell::sidebar::SIDEBAR_WIDTH - 64.0).max(360.0);
-    let height = (size.1 - 48.0).max(320.0);
-    let mut next = 0;
+    let with_panel = destination == Destination::Chat;
+    let frame = crate::shell::frame_size(size, with_panel, th);
     let content: ViewNode = match destination {
-        Destination::Chat => {
-            features::chat::view(state, width, height, palette).into_node(&mut next)
-        }
-        Destination::Models => {
-            features::models::view(state, width, height, palette).into_node(&mut next)
-        }
-        Destination::LocalModels => {
-            features::local_models::view(state, width, height, palette).into_node(&mut next)
-        }
-        Destination::Settings => {
-            features::settings::settings_view(state.mode.get(), palette, move || {
-                state.toggle_theme()
-            })
-            .into_node(&mut next)
-        }
+        Destination::Chat => crate::ui::node(features::chat::stage(state, frame, th)),
+        Destination::Models => crate::ui::node(features::models::view(state, frame, th)),
+        Destination::LocalModels => crate::ui::node(features::local_models::view(state, frame, th)),
+        Destination::Settings => crate::ui::node(features::settings::view(state, frame, th)),
     };
-    let selected = state.destination;
-    shell(
+    let panel = with_panel.then(|| {
+        crate::ui::node(features::chat::panel(
+            state,
+            size.1 - 2.0 * th.s.frame_inset,
+            th,
+        ))
+    });
+    crate::ui::node(shell(
+        state,
         destination,
-        palette,
-        &sidebar_status(state),
-        move |picked| selected.set(picked),
+        th,
+        &rail_status(state),
+        panel,
         content,
-    )
+        size,
+    ))
 }

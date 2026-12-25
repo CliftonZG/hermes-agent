@@ -27,9 +27,21 @@ pub fn spawn(
             let _ = events.send(event);
             wake();
         };
-        let target = match connect_or_launch(&process) {
-            Ok(target) => target,
-            Err(message) => return emit(Event::Disconnected(message)),
+        // Setup failures wait for a retry from the setup screen instead of ending the thread.
+        let target = loop {
+            match connect_or_launch(&process, &|line| emit(Event::Setup(line))) {
+                Ok(target) => break target,
+                Err(message) => {
+                    emit(Event::SetupFailed(message));
+                    loop {
+                        match commands.recv() {
+                            Ok(Command::RetrySetup) => break,
+                            Ok(_) => {}
+                            Err(_) => return,
+                        }
+                    }
+                }
+            }
         };
         let _ = endpoint.send(target.clone());
         let mut protocol = Protocol::default();

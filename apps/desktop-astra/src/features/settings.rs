@@ -1,173 +1,247 @@
-//! Settings area — profiles, appearance, and app configuration.
-//!
-//! Ported incrementally from the Electron settings surface. This increment lands the Appearance
-//! section with a working Dark/Light theme toggle bound to the app's theme mode, plus the pane
-//! scaffold (sectioned layout) the remaining settings groups will slot into.
+//! Settings › Appearance: the design system, color mode and accent, plus where custom design
+//! systems are read from.
 
 use astra::prelude::*;
 
-use crate::features::area_heading;
-use crate::theme::{Mode, Palette};
+use crate::app::AppState;
+use crate::design::{Mode, Theme};
+use crate::ui::{badge, banner, card, hairline, node, page_header, rgba, section, Tone};
 
 pub const AREA_LABEL: &str = "Settings";
 
-/// The live settings view. `mode` is the current theme mode; `on_toggle_theme` flips it.
-#[must_use]
-pub fn settings_view(
-    mode: Mode,
-    palette: Palette,
-    on_toggle_theme: impl Fn() + 'static,
+fn segment(
+    label: &'static str,
+    active: bool,
+    th: Theme,
+    on_click: impl Fn() + 'static,
 ) -> impl View {
-    VStack::new(16.0)
-        .push(area_heading(
-            AREA_LABEL,
-            "Profiles, appearance, and application preferences.",
-            palette,
-        ))
-        .push(section(
-            "Appearance",
-            theme_row(mode, on_toggle_theme),
-            palette,
-        ))
-        .fill_max_size()
-}
-
-/// A titled settings section card.
-fn section(title: &str, body: impl View + 'static, palette: Palette) -> impl View {
-    VStack::new(10.0)
-        .push(
-            text(title)
-                .font_size(16.0)
-                .semibold()
-                .foreground(palette.text),
-        )
-        .push(body)
-        .pad(16.0)
-        .rounded(10.0)
-        .background(palette.surface_bg)
-        .border(1.0, palette.border)
-}
-
-/// The theme toggle row. The `switch` widget renders its own track AND the "Dark theme" label, so
-/// it stands alone — an explicit width gives its track + label room to paint (a zero/!fixed width
-/// collapses the control, which is why it was invisible in a real frame).
-fn theme_row(mode: Mode, on_toggle_theme: impl Fn() + 'static) -> impl View {
-    let is_dark = matches!(mode, Mode::Dark);
     HStack::new(0.0)
         .push(
-            switch("Dark theme", is_dark)
-                .a11y_label("Dark theme")
-                .on_click(on_toggle_theme)
-                .width(200.0)
-                .height(28.0),
+            text(label)
+                .font_size(th.t.body - 1.0)
+                .medium()
+                .foreground(rgba(if active {
+                    th.c.text
+                } else {
+                    th.c.text_tertiary
+                })),
         )
-        .fill_width()
+        .align_items(CrossAlign::Center)
+        .justify_content(MainJustify::Center)
+        .size(88.0, 30.0)
+        .rounded(th.r.control)
+        .background(rgba(if active {
+            th.c.elevated
+        } else {
+            th.c.control.alpha(0.0)
+        }))
+        .hover_background(rgba(if active {
+            th.c.elevated
+        } else {
+            th.c.control_hover
+        }))
+        .selected(active)
+        .role(SemanticsRoleTag::Tab)
+        .a11y_label(label)
+        .on_click(on_click)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use astra::testing::TestScene;
-    use std::cell::RefCell;
-    use std::rc::Rc;
+fn mode_control(state: AppState, th: Theme) -> impl View {
+    let mode = state.mode();
+    HStack::new(2.0)
+        .push(segment("Dark", mode == Mode::Dark, th, move || {
+            state.set_mode(Mode::Dark)
+        }))
+        .push(segment("Light", mode == Mode::Light, th, move || {
+            state.set_mode(Mode::Light)
+        }))
+        .pad(2.0)
+        .rounded(th.r.control + 2.0)
+        .background(rgba(th.c.control))
+        .role(SemanticsRoleTag::TabList)
+}
 
-    fn scene() -> TestScene {
-        TestScene::new(Constraints {
-            max_width: 800.0,
-            max_height: 600.0,
-        })
-    }
+fn row(
+    title: &str,
+    description: &str,
+    trailing: impl View + 'static,
+    width: f32,
+    th: Theme,
+) -> impl View {
+    HStack::new(12.0)
+        .push(
+            VStack::new(3.0)
+                .push(
+                    text(title.to_owned())
+                        .font_size(th.t.body)
+                        .medium()
+                        .foreground(rgba(th.c.text)),
+                )
+                .push(
+                    text(description.to_owned())
+                        .font_size(th.t.meta)
+                        .foreground(rgba(th.c.text_tertiary))
+                        .wrap(true)
+                        .max_size(width - 320.0, 200.0),
+                ),
+        )
+        .push(spacer())
+        .push(trailing)
+        .align_items(CrossAlign::Center)
+        .width(width - 32.0)
+        .pad_xy(0.0, 16.0)
+}
 
-    #[test]
-    fn shows_the_appearance_section_with_a_theme_toggle() {
-        let mut s = scene();
-        let frame = s.render(settings_view(Mode::Dark, Palette::dark(), || {}));
-        assert!(frame.semantics.iter().any(|n| n.label == "Settings"));
-        assert!(
-            frame.semantics.iter().any(|n| n.label == "Dark theme"),
-            "appearance section should expose the Dark theme toggle"
+#[must_use]
+pub fn view(state: AppState, frame: (f32, f32), th: Theme) -> impl View {
+    let (width, height) = frame;
+    let column = (width - 2.0 * th.s.page_inset).min(th.s.page);
+    let appearance = state.appearance.get();
+    let current = appearance.system().clone();
+
+    let mut systems = VStack::new(0.0);
+    for (index, system) in appearance.systems.iter().enumerate() {
+        if index > 0 {
+            systems = systems.push(hairline(column - 32.0, th));
+        }
+        let selected = system.name == current.name;
+        let name = system.name.clone();
+        let mut title = HStack::new(8.0).push(
+            text(system.label.clone())
+                .font_size(th.t.body)
+                .medium()
+                .foreground(rgba(th.c.text)),
+        );
+        if selected {
+            title = title.push(badge("In use", Tone::Brand, th));
+        }
+        // Each system previews its own brand, canvas and stage.
+        let preview = system.theme(state.mode(), "");
+        let swatches = HStack::new(4.0)
+            .push(
+                box_view()
+                    .size(16.0, 16.0)
+                    .rounded(th.r.chip + 2.0)
+                    .background(rgba(preview.c.canvas))
+                    .border(1.0, rgba(th.c.hairline)),
+            )
+            .push(
+                box_view()
+                    .size(16.0, 16.0)
+                    .rounded(th.r.chip + 2.0)
+                    .background(rgba(preview.c.stage))
+                    .border(1.0, rgba(th.c.hairline)),
+            )
+            .push(
+                box_view()
+                    .size(16.0, 16.0)
+                    .rounded(th.r.chip + 2.0)
+                    .background(rgba(preview.c.brand)),
+            );
+        systems = systems.push(
+            HStack::new(12.0)
+                .push(
+                    VStack::new(3.0)
+                        .push(title.align_items(CrossAlign::Center))
+                        .push(
+                            text(system.description.clone())
+                                .font_size(th.t.meta)
+                                .foreground(rgba(th.c.text_tertiary))
+                                .wrap(true)
+                                .max_size(column - 200.0, 200.0),
+                        ),
+                )
+                .push(spacer())
+                .push(swatches)
+                .align_items(CrossAlign::Center)
+                .width(column - 32.0)
+                .pad_xy(0.0, 14.0)
+                .selected(selected)
+                .role(SemanticsRoleTag::ListItem)
+                .a11y_label(system.label.clone())
+                .on_click(move || state.set_design_system(name.clone())),
         );
     }
 
-    #[test]
-    fn toggling_the_theme_switch_fires_the_callback() {
-        let toggled = Rc::new(RefCell::new(0u32));
-        let sink = Rc::clone(&toggled);
-        let mut s = scene();
-        s.render_with(move || {
-            let sink = Rc::clone(&sink);
-            settings_view(Mode::Dark, Palette::dark(), move || *sink.borrow_mut() += 1)
-        });
-        assert!(s.click_label_action("Dark theme"));
-        assert_eq!(*toggled.borrow(), 1);
+    let mut look = VStack::new(0.0).push(row(
+        "Color mode",
+        "Dark navy or light surfaces.",
+        mode_control(state, th),
+        column,
+        th,
+    ));
+    if !current.accents.is_empty() {
+        let chosen = appearance.prefs.accent.clone();
+        let mut swatches = HStack::new(8.0);
+        for accent in &current.accents {
+            let active = chosen == accent.name || (chosen.is_empty() && accent.name == "blue");
+            let name = accent.name.clone();
+            let swatch = HStack::new(0.0)
+                .push(if active {
+                    node(dot(8.0).background(rgba(accent.on)))
+                } else {
+                    node(box_view().size(1.0, 1.0))
+                })
+                .size(22.0, 22.0)
+                .align_items(CrossAlign::Center)
+                .justify_content(MainJustify::Center)
+                .rounded(th.r.round)
+                .background(rgba(accent.fill))
+                .border(
+                    if active { 2.0 } else { 1.0 },
+                    rgba(if active { th.c.text } else { th.c.hairline }),
+                )
+                .selected(active)
+                .role(SemanticsRoleTag::Button)
+                .a11y_label(format!("Accent {}", accent.name))
+                .on_click(move || state.set_accent(name.clone()));
+            swatches = swatches.push(swatch);
+        }
+        look = look.push(hairline(column - 32.0, th)).push(row(
+            "Accent",
+            "The color of primary actions and selection.",
+            swatches,
+            column,
+            th,
+        ));
     }
 
-    #[test]
-    fn toggling_keeps_the_label_full_contrast_across_reconciles() {
-        use astra::render::DrawCommand;
-        use std::cell::Cell;
-        use std::rc::Rc;
-
-        // Mirror the live toggle path: a mode signal drives the palette AND the applied theme, and
-        // the switch toggles the signal. Then reconcile (not remount) and assert the label color
-        // tracks the new theme instead of going stale (the "label turns gray on toggle" report).
-        let dark = Rc::new(Cell::new(true));
-        let d = Rc::clone(&dark);
-        let mut s = TestScene::new(Constraints {
-            max_width: 700.,
-            max_height: 200.,
-        });
-
-        let build = move || {
-            let mode = if d.get() { Mode::Dark } else { Mode::Light };
-            let palette = mode.palette();
-            let d2 = Rc::clone(&d);
-            settings_view(mode, palette, move || d2.set(!d2.get()))
-        };
-
-        // Frame 1: dark. Apply the dark theme as the live app does before building.
-        s.host.set_theme(Palette::dark().to_tokens());
-        s.render_with(build.clone());
-
-        // Toggle via the switch (flips the signal to light).
-        assert!(s.click_label_action("Dark theme"));
-
-        // Frame 2: the live app applies the now-current mode's theme, then rebuilds.
-        s.host.set_theme(Palette::light().to_tokens());
-        let frame = s.render_with(build);
-
-        let label = frame.display_list.commands.iter().find_map(|c| match c {
-            DrawCommand::AlignedTextRun { text, color, .. } if text == "Dark theme" => Some(*color),
-            _ => None,
-        });
-        let label = label.expect("label should paint");
-        let expected = Palette::light().text;
-        assert!(
-            (label.r - expected[0]).abs() < 0.02 && (label.g - expected[1]).abs() < 0.02,
-            "after toggling, the label color {label:?} should match the light theme text {expected:?}, not a stale value"
-        );
+    let mut page = VStack::new(th.s.rhythm)
+        .push(page_header(
+            AREA_LABEL,
+            "How Hermes looks on this machine.",
+            column,
+            th,
+        ))
+        .push(section("Design system", card(systems, column, th), th));
+    if current.name != appearance.launched_with {
+        page = page.push(banner(
+            "Colors and shapes changed now. The new design system's fonts apply the next time Hermes starts.",
+            Tone::Brand,
+            column,
+            th,
+        ));
     }
-
-    #[test]
-    fn the_theme_switch_actually_paints() {
-        // Regression: the switch was present in the semantics tree but collapsed to zero size, so
-        // it painted nothing (caught only by eye on a real GPU frame). Assert the rendered frame
-        // emits draw commands and that the switch's hit target has a non-zero size.
-        let mut s = scene();
-        let frame = s.render(settings_view(Mode::Dark, Palette::dark(), || {}));
-        assert!(
-            !frame.display_list.commands.is_empty(),
-            "the settings frame should paint something"
-        );
-        let switch_target = frame
-            .hit_targets
-            .iter()
-            .find(|t| t.action.is_some())
-            .expect("the switch should have a hit target");
-        assert!(
-            switch_target.rect.width >= 40.0 && switch_target.rect.height >= 20.0,
-            "the switch must be laid out large enough to render its 42x22 track, got {:?}",
-            switch_target.rect
-        );
+    for problem in &appearance.problems {
+        page = page.push(banner(problem.clone(), Tone::Bad, column, th));
     }
+    page = page.push(section("Look", card(look, column, th), th)).push(
+        text(format!(
+            "Add your own design systems as JSON files in {}.",
+            crate::design::user_dir().display()
+        ))
+        .font_size(th.t.meta)
+        .foreground(rgba(th.c.text_quaternary))
+        .wrap(true)
+        .max_size(column, 200.0),
+    );
+    scroll_view(width, height, height)
+        .push(
+            HStack::new(0.0)
+                .push(page.width(column).pad_xy(0.0, th.s.page_top))
+                .width(width)
+                .justify_content(MainJustify::Center),
+        )
+        .scroll_id("settings.page")
+        .background(rgba(th.c.stage.alpha(0.0)))
 }
