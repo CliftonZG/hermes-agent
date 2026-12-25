@@ -30,11 +30,12 @@ fn main() {
         }
     }
 
-    let dark = matches!(state.mode.get(), theme::Mode::Dark);
+    // Start with the Hermes palette's tokens so widget painting (scroll surfaces, controls) matches
+    // the app, not stock dark. Runtime theme flips go through set_app_theme in root_view.
     let config = AppConfig::default()
         .title("Hermes")
         .size(1180.0, 760.0)
-        .dark_mode(dark);
+        .theme(state.mode.get().palette().to_tokens());
 
     run_app(config, move || root_view(state));
 }

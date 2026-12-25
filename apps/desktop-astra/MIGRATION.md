@@ -90,6 +90,15 @@ missing, what was added, the test that proves it.
    single-line field dispatches the current text, mirroring `on_slider_change`) plus `TestScene`
    field accessors (`field_value` / `set_field_value` / `focus_field`). Tests:
    `single_line_field_submits_its_text_on_enter`, `text_handler_registers_invokes_with_value_and_clears`.
+6. **No runtime theme switch / custom startup theme for `run_app`** (astra-ui `ac33ab3`).
+   `run_app` fixed the theme at startup from a `dark_mode` bool, so a dark/light toggle reskinned
+   only the app's explicitly-colored views while widget painting (e.g. `ScrollView`'s
+   `theme.surface` fill) stayed on the startup theme — the chat transcript and session list
+   painted gray in light mode. Added `set_app_theme(ThemeTokens)` (applied before the next frame)
+   and `AppConfig::theme(..)` (start from an explicit palette). The desktop now boots with the
+   Hermes palette and re-requests the theme in `root_view` whenever the mode signal changes. Found
+   via a screenshot of the running app in light mode. Tests in `astra-app/src/lib.rs`.
+
 5. **Handlers couldn't read/write fields they don't own** (astra-ui `240bc6b`). A click handler
    (e.g. a Send button) could not read the composer text nor clear it, since closures have no host
    reference. Added a per-window field-value bus: the host publishes named field values each frame

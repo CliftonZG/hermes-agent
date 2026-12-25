@@ -100,7 +100,11 @@ pub fn load_into<T: crate::api::client::Transport>(
 #[must_use]
 pub fn root_view(state: AppState) -> impl View {
     let dest = state.destination.get();
-    let palette = state.mode.get().palette();
+    let mode = state.mode.get();
+    let palette = mode.palette();
+    // Keep the app-wide theme (widget painting) in sync with the mode signal: requested each build
+    // so a dark/light toggle reskins scroll surfaces and controls, not just our own backgrounds.
+    astra_app::set_app_theme(palette.to_tokens());
     let destination = state.destination;
 
     shell(

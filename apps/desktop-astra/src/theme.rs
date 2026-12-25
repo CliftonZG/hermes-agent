@@ -89,10 +89,8 @@ impl Palette {
 
     /// Astra's coarse theme tokens derived from this palette, for `AstraApp::new`.
     ///
-    /// Not yet wired into the binary: `run_app` currently takes only a `dark_mode` bool, so the
-    /// full token mapping is consumed once the app constructs its own `AstraApp` (theme-switching
-    /// increment). Covered by tests meanwhile.
-    #[allow(dead_code)]
+    /// Drives both the startup theme (`AppConfig::theme`) and runtime theme switches
+    /// (`astra_app::set_app_theme`), so widget painting follows the Hermes palette.
     #[must_use]
     pub fn to_tokens(self) -> ThemeTokens {
         let c = |a: [f32; 4]| Color::rgba(a[0], a[1], a[2], a[3]);
@@ -109,10 +107,8 @@ impl Palette {
     }
 }
 
-/// Which theme mode the app is in. `Light` is selectable in tests and by the theme-switching
-/// increment; the binary currently boots dark.
+/// Which theme mode the app is in. The Settings toggle flips between the two at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum Mode {
     Dark,
     Light,
