@@ -1,6 +1,7 @@
 //! Chat: the conversation list panel, and the stage with the transcript, the agent's questions
 //! and the composer.
 
+pub mod anim;
 pub mod composer;
 pub mod markdown;
 pub mod session_list;

@@ -43,6 +43,7 @@ Appearance switches system, dark/light and accent.
 ## Works against the real backend
 
 - Chat with streamed replies, Markdown (headings, lists, quotes, code), a working row, stop,
+  with motion: a new reply fades and slides in (~260ms), the wait indicator breathes.
   conversations grouped by recency, approval and single-question prompts.
 - Model picker (`/api/model/options`, `/api/model/set`).
 - Local models: status, jobs with progress, install, quickstart, start/stop, activate, engine

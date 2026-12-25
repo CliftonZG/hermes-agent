@@ -8,13 +8,34 @@
 use astra::prelude::*;
 use astra::widgets::ViewNode;
 
+use std::cell::Cell;
+
 use super::markdown::{parse, Block};
-use super::{column_width, ChatState, Message};
+use super::{anim, column_width, ChatState, Message};
 use crate::api::rest::Write;
 use crate::app::{write, AppState, TRANSCRIPT};
 use crate::design::Theme;
 use crate::shell::nav::Destination;
 use crate::ui::{btn, display, node, rgba, Variant};
+
+/// Entry reveal (~260ms) of the newest message. Keyed by message count: when it grows, the newest
+/// message starts a fade-and-slide; while the count holds, its progress continues from the stamp.
+fn newest_reveal(count: usize) -> f32 {
+    thread_local! {
+        static SEEN: Cell<(usize, f32)> = const { Cell::new((0, 0.0)) };
+    }
+    SEEN.with(|seen| {
+        let (last_count, start) = seen.get();
+        let start = if count != last_count {
+            let now = anim::now();
+            seen.set((count, now));
+            now
+        } else {
+            start
+        };
+        anim::progress(start, 0.26)
+    })
+}
 
 /// Starter prompts on the empty screen. Clicking one sends it.
 pub const SUGGESTIONS: [(&str, &str); 3] = [
@@ -98,7 +119,10 @@ fn block_view(block: &Block, width: f32, th: Theme) -> ViewNode {
     }
 }
 
-fn message_view(message: &Message, width: f32, th: Theme) -> ViewNode {
+/// `reveal` is the newest message's 0..1 entry progress; 1.0 for settled messages. The message
+/// fades in and slides up a few pixels (a shrinking top margin), matching the Electron reply.
+fn message_view(message: &Message, reveal: f32, width: f32, th: Theme) -> ViewNode {
+    let slide = (1.0 - reveal) * 8.0;
     if message.user {
         let bubble = container(
             text(message.text.clone())
@@ -117,7 +141,9 @@ fn message_view(message: &Message, width: f32, th: Theme) -> ViewNode {
             HStack::new(0.0)
                 .push(bubble)
                 .width(width)
-                .justify_content(MainJustify::End),
+                .justify_content(MainJustify::End)
+                .margin_xy(0.0, slide)
+                .opacity(reveal),
         );
     }
     let mut column = VStack::new(12.0);
@@ -127,6 +153,8 @@ fn message_view(message: &Message, width: f32, th: Theme) -> ViewNode {
     node(
         column
             .width(width)
+            .margin_xy(0.0, slide)
+            .opacity(reveal)
             .a11y_label(format!("Hermes: {}", message.text)),
     )
 }
@@ -138,12 +166,15 @@ fn working(activity: &str, th: Theme) -> impl View {
     } else {
         activity.to_owned()
     };
+    // The brand pixel breathes while the agent works (the Electron live-status glyph's role).
+    let beat = 0.5 + anim::pulse(1.2) * 0.5;
     HStack::new(10.0)
         .push(
             box_view()
                 .size(8.0, 8.0)
-                .rounded(1.0)
-                .background(rgba(th.c.brand_ink)),
+                .rounded(2.0)
+                .background(rgba(th.c.brand_ink))
+                .opacity(beat),
         )
         .push(
             text(label.clone())
@@ -271,12 +302,16 @@ pub fn transcript(
 ) -> impl View {
     let column = column_width(width, th);
     let model_ready = !state.catalog.get().model.is_empty();
+    let reveal = newest_reveal(chat.messages.len());
     let mut list = VStack::new(22.0);
     if chat.messages.is_empty() && !chat.busy {
         list = list.push(welcome(state, model_ready, column, th));
     }
-    for message in &chat.messages {
-        list = list.push(message_view(message, column, th));
+    let last = chat.messages.len().saturating_sub(1);
+    for (index, message) in chat.messages.iter().enumerate() {
+        // Only the newest message animates in; the rest are settled.
+        let r = if index == last { reveal } else { 1.0 };
+        list = list.push(message_view(message, r, column, th));
     }
     let waiting = chat.busy
         && chat
