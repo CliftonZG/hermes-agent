@@ -206,7 +206,7 @@ def test_switching_to_uzu_with_start_runs_it_and_makes_its_model_default(api):
     assert status["loaded_models"] == {MODEL: "loaded"}
     uzu = next(e for e in status["available_engines"] if e["name"] == "uzu")
     assert uzu == {"name": "uzu", "label": "mirai uzu", "installed": True, "install_hint": None,
-                   "single_model": True, "model": MODEL}
+                   "can_install": False, "single_model": True, "model": MODEL}
 
 
 def test_switch_without_start_only_saves_when_nothing_runs(api):
@@ -232,3 +232,35 @@ def test_gguf_setup_routes_refuse_under_uzu(api):
     response = api.post("/api/local-models/activate", json={"model_id": "whatever"})
     assert response.status_code == 409
     assert "llama.cpp" in response.json()["detail"]
+
+
+def test_the_app_installs_uzu_itself_when_it_can(api, monkeypatch, tmp_path, fake_mirai):
+    """No terminal: the install route runs the engine's install command as a job. The stand-in
+    "installer" copies the fake mirai into place, like ``brew install --cask mirai`` would."""
+    target = tmp_path / "installed" / "mirai"
+    installer = tmp_path / "fake-brew"
+    installer.write_text(f"#!/bin/sh\necho Downloading mirai\nmkdir -p {target.parent}\n"
+                         f"cp {fake_mirai} {target}\necho done\n")
+    installer.chmod(0o755)
+    monkeypatch.setenv("HERMES_MIRAI_BIN", str(target))
+    monkeypatch.setenv("HERMES_MIRAI_INSTALL", str(installer))
+
+    row = next(e for e in api.get("/api/local-models/status").json()["available_engines"]
+               if e["name"] == "uzu")
+    assert row["installed"] is False and row["can_install"] is True
+
+    response = api.post("/api/local-models/engine/install", json={"engine": "mirai"})
+    assert response.status_code == 200, response.text
+    job = _poll(api, response.json()["job_id"])
+    assert job["status"] == "done", job
+    row = next(e for e in api.get("/api/local-models/status").json()["available_engines"]
+               if e["name"] == "uzu")
+    assert row["installed"] is True
+
+
+def test_installing_uzu_where_it_cannot_run_says_why(api, monkeypatch):
+    monkeypatch.delenv("HERMES_MIRAI_INSTALL", raising=False)
+    monkeypatch.setattr("sys.platform", "linux")
+    response = api.post("/api/local-models/engine/install", json={"engine": "uzu"})
+    assert response.status_code == 409
+    assert "Apple Silicon" in response.json()["detail"]

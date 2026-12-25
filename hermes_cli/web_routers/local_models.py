@@ -92,6 +92,10 @@ class ServerActionBody(BaseModel):
     action: str                 # "stop" | "start"
 
 
+class EngineInstallBody(BaseModel):
+    engine: str                 # a registered engine Hermes installs with its install_command
+
+
 class EngineBody(BaseModel):
     engine: str                 # a registered engine name or alias
     model: str | None = None    # single-model engines (uzu): the model to serve
@@ -630,7 +634,13 @@ def _local_models_status():
 def _engine_fields(section: dict) -> dict[str, Any]:
     """The configured inference engine, every registered one with whether it can launch here, and
     which engine the running server actually is (it differs until a switch restarts it)."""
-    from hermes_cli.local_runtime.engines.base import engine_label, install_hint, locate_binary, served_models
+    from hermes_cli.local_runtime.engines.base import (
+        engine_label,
+        install_command,
+        install_hint,
+        locate_binary,
+        served_models,
+    )
     from hermes_cli.local_runtime.recovery import read_state
 
     configured = str(section.get("engine") or "auto")
@@ -645,8 +655,9 @@ def _engine_fields(section: dict) -> dict[str, Any]:
             installed = _quiet(lambda: locate_binary(strategy) is not None, False)
             hint = None if installed else install_hint(strategy)
         models = served_models(strategy, section)
+        can_install = bool(spec.backend_packages) or _quiet(lambda: install_command(strategy) is not None, False)
         return {"name": spec.name, "label": engine_label(strategy), "installed": installed,
-                "install_hint": hint, "single_model": not spec.router,
+                "install_hint": hint, "can_install": can_install, "single_model": not spec.router,
                 "model": (models or [None])[0] if models is not None else None}
 
     state = _quiet(read_state, {}) if _state_endpoint() is not None else {}
@@ -1176,6 +1187,49 @@ async def local_models_engine(body: EngineBody, profile: Optional[str] = None):
 
     _spawn_job(job, "lr-engine-switch", _run, fail_msg="engine switch failed: %s", profile=profile)
     return {"ok": True, "engine": name, "job_id": job["job_id"]}
+
+
+@router.post("/api/local-models/engine/install")
+def local_models_engine_install(body: EngineInstallBody):
+    """Install an engine Hermes doesn't package (mirai uzu via Homebrew) as a job, so nobody has
+    to open a terminal. llama.cpp keeps its own route (/runtime/install)."""
+    from hermes_cli.local_runtime.engines.base import install_command, locate_binary
+
+    name = resolve_engine_name(body.engine)
+    if name is None:
+        raise HTTPException(status_code=400, detail=f"unknown engine {body.engine!r}")
+    strategy = get_engine_strategy(name)
+    if strategy.spec.backend_packages:
+        raise HTTPException(status_code=400, detail="install this engine with /api/local-models/runtime/install")
+    argv = install_command(strategy)
+    if not argv:
+        from hermes_cli.local_runtime.engines.base import install_hint
+
+        raise HTTPException(status_code=409, detail=install_hint(strategy) or f"{name} cannot be installed here")
+    label = engine_label_for(strategy)
+    job = _job("engine-install", label)
+
+    def run() -> None:
+        import subprocess
+
+        _step(job, "installing-engine", f"Installing {label}")
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+        tail: list[str] = []
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.strip()
+            if line:
+                job["detail"] = line[:200]
+                tail = (tail + [line])[-3:]
+        if proc.wait() != 0:
+            raise RuntimeError(f"installing {label} failed: {' · '.join(tail)}")
+        if locate_binary(strategy) is None:
+            raise RuntimeError(f"{label} installed, but its program was not found")
+        _finish(job, f"{label} installed")
+
+    _spawn_job(job, "lr-engine-install", run, fail_msg="engine install failed: %s")
+    return {"ok": True, "job_id": job["job_id"]}
 
 
 def engine_label_for(strategy) -> str:

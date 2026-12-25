@@ -123,6 +123,13 @@ def served_models(strategy: "EngineStrategy", section: dict) -> list[str] | None
     return list(hook(section)) if callable(hook) else None
 
 
+def install_command(strategy: "EngineStrategy") -> list[str] | None:
+    """The command that installs an engine Hermes doesn't package (e.g. a Homebrew cask), or None
+    when this machine can't install it unattended."""
+    hook = getattr(strategy, "install_command", None)
+    return hook() if callable(hook) else None
+
+
 def install_hint(strategy: "EngineStrategy") -> str | None:
     """Sentence telling the user how to install an engine Hermes cannot install itself."""
     hook = getattr(strategy, "install_hint", None)
@@ -153,3 +160,4 @@ class EngineStrategy(Protocol):
     #   locate_binary() -> Path | None     engines installed outside Hermes's package manager
     #   served_models(section) -> list[str] single-model engines: the configured model id(s)
     #   install_hint() -> str               what to tell a user whose engine binary is missing
+    #   install_command() -> list[str]|None how Hermes installs it for the user, when it can

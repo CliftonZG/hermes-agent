@@ -19,7 +19,7 @@ from importlib import import_module
 
 _EXPORTS = {
     "base": ("EngineSpec", "EngineStrategy", "LaunchContext", "LaunchPlan", "engine_label",
-             "install_hint", "locate_binary", "served_models"),
+             "install_command", "install_hint", "locate_binary", "served_models"),
     "registry": ("EngineConflictError", "all_engine_aliases", "get_engine_strategy",
                  "list_engines", "register_engine", "resolve_engine_name"),
     "llamacpp": ("DefaultRouterStrategy", "LlamaCppStrategy", "LLAMACPP_ALIASES",

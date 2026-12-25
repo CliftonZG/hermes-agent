@@ -70,12 +70,33 @@ class UzuStrategy:
         model = str((sub or {}).get("model") or "").strip() if isinstance(sub, dict) else ""
         return [model] if model else []
 
+    @staticmethod
+    def _brew() -> Path | None:
+        found = shutil.which("brew")
+        if found:
+            return Path(found)
+        return next((p for p in (Path("/opt/homebrew/bin/brew"), Path("/usr/local/bin/brew"))
+                     if p.is_file() and os.access(p, os.X_OK)), None)
+
+    def install_command(self) -> list[str] | None:
+        """``brew install --cask mirai`` on an Apple Silicon Mac with Homebrew; else None.
+        ``HERMES_MIRAI_INSTALL`` overrides the command (tests, private mirrors)."""
+        override = os.environ.get("HERMES_MIRAI_INSTALL", "").strip()
+        if override:
+            return override.split()
+        if sys.platform != "darwin" or platform.machine() != "arm64":
+            return None
+        brew = self._brew()
+        return [str(brew), "install", "--cask", "mirai"] if brew else None
+
     def install_hint(self) -> str:
         if sys.platform != "darwin" or platform.machine() != "arm64":
             return ("mirai uzu runs only on Apple Silicon Macs. Switch the inference engine back "
                     "to llama.cpp under Local models.")
-        return ("The mirai uzu engine isn't installed. Install it with `brew install --cask mirai`, "
-                "then start the local server again.")
+        if self._brew() is None:
+            return ("The mirai uzu engine needs Homebrew to install. Install Homebrew from "
+                    "https://brew.sh, then choose Install here.")
+        return "The mirai uzu engine isn't installed yet. Choose Install to add it."
 
     def build_launch_plan(self, ctx: LaunchContext) -> LaunchPlan:
         if not ctx.model:
