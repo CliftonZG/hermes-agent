@@ -81,9 +81,101 @@ impl LocalModelsStatus {
     }
 }
 
+/// One row in the conversation sidebar. Ported from `SessionInfo`; only the fields the list
+/// renders are modeled. `title`/`preview` are nullable on the wire, so a missing title falls back
+/// to the preview or a generic label (see [`Self::display_title`]).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct SessionSummary {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub preview: Option<String>,
+    #[serde(default)]
+    pub message_count: u32,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub unread: bool,
+    /// Last-activity timestamp (unix epoch ms), used for recency ordering.
+    #[serde(default)]
+    pub last_active: i64,
+}
+
+impl SessionSummary {
+    /// The label to show for this session: its title, else a trimmed preview, else a fallback.
+    #[must_use]
+    pub fn display_title(&self) -> String {
+        if let Some(t) = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return t.to_owned();
+        }
+        if let Some(p) = self
+            .preview
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let truncated: String = p.chars().take(60).collect();
+            return truncated;
+        }
+        "Untitled conversation".to_owned()
+    }
+}
+
+/// `GET /api/sessions` — a page of conversation summaries.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct SessionsResponse {
+    #[serde(default)]
+    pub sessions: Vec<SessionSummary>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_display_title_prefers_title_then_preview_then_fallback() {
+        let titled = SessionSummary {
+            id: "1".into(),
+            title: Some("Deploy plan".into()),
+            preview: Some("let's ship".into()),
+            message_count: 3,
+            pinned: false,
+            unread: false,
+            last_active: 0,
+        };
+        assert_eq!(titled.display_title(), "Deploy plan");
+
+        let preview_only = SessionSummary {
+            title: Some("   ".into()),
+            ..titled.clone()
+        };
+        assert_eq!(preview_only.display_title(), "let's ship");
+
+        let empty = SessionSummary {
+            title: None,
+            preview: None,
+            ..titled
+        };
+        assert_eq!(empty.display_title(), "Untitled conversation");
+    }
+
+    #[test]
+    fn sessions_response_parses_a_page() {
+        let json = r#"{"sessions":[
+            {"id":"a","title":"First","message_count":2,"last_active":1700000000000,"pinned":true},
+            {"id":"b","preview":"hello there","message_count":1}
+        ]}"#;
+        let resp: SessionsResponse = serde_json::from_str(json).expect("sessions page parses");
+        assert_eq!(resp.sessions.len(), 2);
+        assert!(resp.sessions[0].pinned);
+        assert_eq!(resp.sessions[1].display_title(), "hello there");
+    }
 
     #[test]
     fn status_parses_and_ignores_unknown_fields() {

@@ -120,5 +120,10 @@ missing, what was added, the test that proves it.
   button reads the live field via the field-value bus; both paths clear the input after sending.
   Submitting appends the user message plus a placeholder assistant reply (real streaming awaits
   the prompt protocol). 10 chat tests + 2 app wiring tests.
+- [x] **Session list** — the conversation sidebar. `SessionSummary` model (+`display_title`
+  title→preview→fallback) and an `ApiClient::list_sessions` method. A scrollable, selectable list
+  (active row `aria-selected`, unread dot, pin marker) laid out left of the transcript, making chat
+  a two-column view. 4 list tests + 3 model/client tests + 1 app selection test.
 - [ ] Live fetch loop — drive panes from a real `ApiClient` (HTTP transport + refresh tick)
-- [ ] Session list (conversation sidebar) + real prompt/stream protocol
+- [ ] Real prompt/stream protocol (gateway WebSocket) for live assistant replies
+- [ ] Settings / Models panes

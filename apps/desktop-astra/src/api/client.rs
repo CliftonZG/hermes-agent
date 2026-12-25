@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use serde::de::DeserializeOwned;
 
-use crate::api::model::{LocalModelsStatus, StatusResponse};
+use crate::api::model::{LocalModelsStatus, SessionsResponse, StatusResponse};
 
 /// An API transport error. Kept coarse on purpose — the UI distinguishes "couldn't reach the
 /// backend" from "the backend answered with an error", which is all the panes need to decide
@@ -78,6 +78,11 @@ impl<T: Transport> ApiClient<T> {
     /// Local-models runtime status for the Local Models pane.
     pub fn local_models_status(&self) -> Result<LocalModelsStatus, ApiError> {
         self.get_json("/api/local-models/status")
+    }
+
+    /// A page of conversation summaries for the chat sidebar (recency order, archived excluded).
+    pub fn list_sessions(&self, limit: u32) -> Result<SessionsResponse, ApiError> {
+        self.get_json(&format!("/api/sessions?limit={limit}&offset=0"))
     }
 
     /// GET `path` and decode the JSON body into `R`, mapping a non-2xx status to [`ApiError::Status`].
@@ -229,5 +234,15 @@ mod tests {
             .local_models_status()
             .expect("local models status should decode");
         assert_eq!(st.readiness_label(), "Running");
+    }
+
+    #[test]
+    fn list_sessions_requests_the_right_path_and_decodes() {
+        let body = r#"{"sessions":[{"id":"x","title":"Hi","message_count":1}]}"#;
+        let client =
+            ApiClient::new(FakeTransport::new().with_ok("/api/sessions?limit=25&offset=0", body));
+        let page = client.list_sessions(25).expect("sessions should decode");
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].display_title(), "Hi");
     }
 }

@@ -9,7 +9,7 @@ use astra::reactive::CxSignal;
 
 use std::rc::Rc;
 
-use crate::api::model::LocalModelsStatus;
+use crate::api::model::{LocalModelsStatus, SessionSummary};
 use crate::features;
 use crate::features::chat::message::{ChatMessage, Role};
 use crate::features::local_models::Action as LocalModelsAction;
@@ -36,10 +36,14 @@ pub struct AppState {
     /// The active conversation transcript. `Rc<[..]>` so the `Copy` signal holds a cheap,
     /// cloneable snapshot rather than owning a growable Vec behind the handle.
     pub messages: CxSignal<Rc<Vec<ChatMessage>>>,
+    /// The conversation sidebar list.
+    pub sessions: CxSignal<Rc<Vec<SessionSummary>>>,
+    /// The currently open session id, if any.
+    pub active_session: CxSignal<Option<String>>,
 }
 
 impl AppState {
-    /// Initial state: Chat selected, dark mode, no data loaded, empty transcript.
+    /// Initial state: Chat selected, dark mode, no data loaded, empty transcript and session list.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -47,6 +51,8 @@ impl AppState {
             mode: signal(Mode::Dark),
             local_models: signal(None),
             messages: signal(Rc::new(Vec::new())),
+            sessions: signal(Rc::new(Vec::new())),
+            active_session: signal(None),
         }
     }
 }
@@ -93,20 +99,32 @@ fn chat_content(state: AppState, palette: Palette) -> astra::widgets::ViewNode {
     use astra::widgets::View;
     let mut next = 0;
     let messages = state.messages.get();
+    let sessions = state.sessions.get();
+    let active = state.active_session.get();
     let msgs = state.messages;
-    features::chat::conversation_view(&messages, CONTENT_W, CONTENT_H, palette, move |text| {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let mut updated: Vec<ChatMessage> = (*msgs.get()).clone();
-        updated.push(ChatMessage::new(Role::User, trimmed));
-        updated.push(ChatMessage::new(
-            Role::Assistant,
-            "(the assistant reply will stream here once the prompt protocol is wired)",
-        ));
-        msgs.set(Rc::new(updated));
-    })
+    let active_sig = state.active_session;
+    features::chat::conversation_view(
+        &sessions,
+        active.as_deref(),
+        &messages,
+        CONTENT_W,
+        CONTENT_H,
+        palette,
+        move |text| {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let mut updated: Vec<ChatMessage> = (*msgs.get()).clone();
+            updated.push(ChatMessage::new(Role::User, trimmed));
+            updated.push(ChatMessage::new(
+                Role::Assistant,
+                "(the assistant reply will stream here once the prompt protocol is wired)",
+            ));
+            msgs.set(Rc::new(updated));
+        },
+        move |session_id| active_sig.set(Some(session_id)),
+    )
     .into_node(&mut next)
 }
 
@@ -297,6 +315,35 @@ mod tests {
                 .any(|n| n.label == "You: what time is it?"),
             "the submitted message should appear in the transcript"
         );
+    }
+
+    #[test]
+    fn clicking_a_session_in_the_sidebar_sets_the_active_session() {
+        let state = AppState::new(); // on Chat
+        state.sessions.set(Rc::new(vec![
+            SessionSummary {
+                id: "a".into(),
+                title: Some("Deploy plan".into()),
+                preview: None,
+                message_count: 2,
+                pinned: false,
+                unread: false,
+                last_active: 2,
+            },
+            SessionSummary {
+                id: "b".into(),
+                title: Some("Bug triage".into()),
+                preview: None,
+                message_count: 1,
+                pinned: false,
+                unread: false,
+                last_active: 1,
+            },
+        ]));
+        let mut s = scene();
+        s.render_with(move || root_view(state));
+        assert!(s.click_label_action("Bug triage"));
+        assert_eq!(state.active_session.get().as_deref(), Some("b"));
     }
 
     #[test]
