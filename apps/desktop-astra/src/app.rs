@@ -87,8 +87,25 @@ fn content_for(state: AppState, dest: Destination, palette: Palette) -> astra::w
     match dest {
         Destination::Chat => chat_content(state, palette).into_node(&mut next),
         Destination::LocalModels => local_models_content(state, palette).into_node(&mut next),
+        Destination::Settings => settings_content(state, palette).into_node(&mut next),
         other => features::view_for(other, palette),
     }
+}
+
+/// Settings pane bound to the theme mode signal: the Dark-theme toggle flips `mode`, repainting
+/// the whole app with the other palette.
+fn settings_content(state: AppState, palette: Palette) -> astra::widgets::ViewNode {
+    use astra::widgets::View;
+    let mut next = 0;
+    let mode = state.mode.get();
+    let mode_sig = state.mode;
+    features::settings::settings_view(mode, palette, move || {
+        mode_sig.set(match mode_sig.get() {
+            Mode::Dark => Mode::Light,
+            Mode::Light => Mode::Dark,
+        });
+    })
+    .into_node(&mut next)
 }
 
 /// Chat pane bound to the transcript signal. Submitting a message appends it to the transcript

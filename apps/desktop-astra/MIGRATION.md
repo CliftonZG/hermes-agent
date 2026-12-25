@@ -126,4 +126,8 @@ missing, what was added, the test that proves it.
   a two-column view. 4 list tests + 3 model/client tests + 1 app selection test.
 - [ ] Live fetch loop — drive panes from a real `ApiClient` (HTTP transport + refresh tick)
 - [ ] Real prompt/stream protocol (gateway WebSocket) for live assistant replies
-- [ ] Settings / Models panes
+- [x] **Settings pane (Appearance)** — sectioned settings layout with a working Dark/Light theme
+  toggle bound to the app's `mode` signal (flipping it repaints the whole app). 2 tests. Remaining
+  settings groups (profiles, general) slot into the same section scaffold.
+- [ ] Models pane
+- [ ] Live fetch loop + real prompt/stream protocol
