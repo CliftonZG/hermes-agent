@@ -22,6 +22,9 @@ pub struct SessionSummary {
     /// Pinned to the top of the list.
     #[serde(deserialize_with = "nullable")]
     pub pinned: bool,
+    /// The owning agent/profile handle, present on sidebar rows (added by `_tag_rows`). Absent on
+    /// plain `/api/sessions` rows, so keep `#[serde(default)]` — those rows still decode.
+    pub profile: Option<String>,
 }
 
 impl SessionSummary {
@@ -43,6 +46,72 @@ impl SessionSummary {
 #[serde(default)]
 pub struct SessionsResponse {
     pub sessions: Vec<SessionSummary>,
+}
+
+/// One stored gateway connection (a "device") from the public registry.
+///
+/// NOTE: the public/stored shape carries NO live online/connected boolean. The Electron
+/// "CONNECTED" badge is runtime state the desktop computes from a live socket, not from this
+/// read; the only durable signal here is whether this connection is the registry `primary`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct GatewayConnection {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    /// `cloud` | `remote` | `local`.
+    pub kind: String,
+    #[serde(rename = "authMode")]
+    pub auth_mode: Option<String>,
+}
+
+impl GatewayConnection {
+    /// A name for the row: the label, falling back to the url, then the id.
+    // Consumed by the tree view (FEAT-002); the data layer defines it here.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn display_label(&self) -> &str {
+        [self.label.as_str(), self.url.as_str(), self.id.as_str()]
+            .into_iter()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+    }
+}
+
+/// `GET /api/gateway-connections`: the public registry of stored connections.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct GatewayConnections {
+    pub version: Option<u32>,
+    /// The id of the current/default connection, or `null`.
+    pub primary: Option<String>,
+    pub connections: Vec<GatewayConnection>,
+}
+
+impl GatewayConnections {
+    /// Whether `id` is the registry's primary (current/default) connection.
+    // Consumed by the tree view (FEAT-002); the data layer defines it here.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn is_primary(&self, id: &str) -> bool {
+        self.primary.as_deref() == Some(id)
+    }
+}
+
+/// One slice of the sidebar payload (`recents`, `cron`, `messaging`). Only `sessions` is modeled.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SidebarSlice {
+    pub sessions: Vec<SessionSummary>,
+}
+
+/// `GET /api/profiles/sessions/sidebar`: sessions grouped by agent/profile. Only `recents` is
+/// modeled; serde drops the `cron`/`messaging`/`errors`/`storage` slices.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SidebarSessions {
+    pub recents: SidebarSlice,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -282,5 +351,73 @@ mod tests {
         .unwrap();
         assert_eq!(job.headline(), "Switching engine: mirai uzu");
         assert!(job.is_active());
+    }
+
+    // A sidebar row carries the extra `_tag_rows` fields; the `profile` handle must decode and the
+    // unknown `is_active`/`is_default_profile` are ignored.
+    #[test]
+    fn decodes_a_sidebar_row_with_its_profile_handle() {
+        let row: SessionSummary = serde_json::from_str(
+            r#"{"id":"local-a1","title":"Plan the week","preview":"Plan the week","message_count":4,
+            "last_active":1798184848.27,"started_at":1798184821.35,"pinned":false,
+            "profile":"henrybot","is_default_profile":false,"is_active":true}"#,
+        )
+        .unwrap();
+        assert_eq!(row.profile.as_deref(), Some("henrybot"));
+        assert_eq!(row.display_title(), "Plan the week");
+    }
+
+    // Trimmed public_registry from `GET /api/gateway-connections`.
+    #[test]
+    fn decodes_the_public_gateway_registry() {
+        let reg: GatewayConnections = serde_json::from_str(
+            r#"{"version":3,"primary":"conn-cloud","launchMode":"auto","lastUsed":"conn-cloud",
+            "secureTokenStorage":true,"connections":[
+            {"id":"conn-cloud","label":"Hermes Cloud","url":"https://cloud.hermes.dev","kind":"cloud",
+             "authMode":"token","tokenSet":true,"tokenPreview":"sk-…abcd","headerNames":[]},
+            {"id":"conn-local","label":"","url":"http://127.0.0.1:8873","kind":"local",
+             "authMode":null,"tokenSet":false,"tokenPreview":null,"headerNames":["X-Hermes"]}],
+            "quarantined":[{"reason":"bad url","label":"old box"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(reg.version, Some(3));
+        assert_eq!(reg.primary.as_deref(), Some("conn-cloud"));
+        assert_eq!(reg.connections.len(), 2);
+        let cloud = &reg.connections[0];
+        assert_eq!(cloud.id, "conn-cloud");
+        assert_eq!(cloud.label, "Hermes Cloud");
+        assert_eq!(cloud.url, "https://cloud.hermes.dev");
+        assert_eq!(cloud.kind, "cloud");
+        assert_eq!(cloud.auth_mode.as_deref(), Some("token"));
+        assert_eq!(cloud.display_label(), "Hermes Cloud");
+        assert!(reg.is_primary("conn-cloud"));
+        // An empty label falls back to the url.
+        assert_eq!(reg.connections[1].display_label(), "http://127.0.0.1:8873");
+        assert!(!reg.is_primary("conn-local"));
+    }
+
+    // Trimmed `GET /api/profiles/sessions/sidebar`: two recents under different profiles; the
+    // cron/messaging/errors/storage slices are ignored.
+    #[test]
+    fn decodes_the_sidebar_tree_grouped_by_profile() {
+        let sidebar: SidebarSessions = serde_json::from_str(
+            r#"{"recents":{"sessions":[
+            {"id":"s1","title":"Daily standup","message_count":2,"pinned":false,
+             "profile":"Hermes","is_default_profile":true,"is_active":true},
+            {"id":"s2","title":"Debug the build","message_count":9,"pinned":true,
+             "profile":"claudey","is_default_profile":false,"is_active":false}],
+            "profiles_truncated":{"Hermes":false},"profiles_usage":{}},
+            "cron":{"sessions":[]},"messaging":{"sessions":[],"total":0},"errors":[],"storage":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(sidebar.recents.sessions.len(), 2);
+        assert_eq!(
+            sidebar.recents.sessions[0].profile.as_deref(),
+            Some("Hermes")
+        );
+        assert_eq!(
+            sidebar.recents.sessions[1].profile.as_deref(),
+            Some("claudey")
+        );
     }
 }

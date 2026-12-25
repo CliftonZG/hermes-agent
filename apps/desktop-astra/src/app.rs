@@ -12,7 +12,9 @@ use astra::reactive::CxSignal;
 use astra::widgets::{request_scroll_offset, View, ViewNode};
 
 use crate::api::gateway::{Command, Event, Routed};
-use crate::api::model::{Job, LocalModelsStatus, ModelCatalog, SessionSummary};
+use crate::api::model::{
+    GatewayConnections, Job, LocalModelsStatus, ModelCatalog, SessionSummary, SidebarSessions,
+};
 use crate::api::rest::{Notice, Snapshot, Write};
 use crate::design::{self, DesignSystem, Mode, Prefs, Theme};
 use crate::features;
@@ -122,6 +124,10 @@ pub struct AppState {
     pub catalog: CxSignal<Rc<ModelCatalog>>,
     pub local: CxSignal<Option<Rc<LocalModelsStatus>>>,
     pub jobs: CxSignal<Rc<Vec<Job>>>,
+    /// The stored gateway connections (devices) for the tree.
+    pub connections: CxSignal<Rc<GatewayConnections>>,
+    /// The sessions grouped by agent/profile for the sidebar tree.
+    pub sidebar: CxSignal<Rc<SidebarSessions>>,
     /// The last action outcome or read failure, shown until the next refresh.
     pub notice: CxSignal<Option<Notice>>,
     /// The local server was started once on launch for a local default model.
@@ -153,6 +159,8 @@ impl AppState {
             catalog: signal(Rc::default()),
             local: signal(None),
             jobs: signal(Rc::default()),
+            connections: signal(Rc::default()),
+            sidebar: signal(Rc::default()),
             notice: signal(None),
             warmed: signal(false),
             pending_engine: signal(None),
@@ -636,6 +644,12 @@ impl AppState {
         }
         if let Some(jobs) = snapshot.jobs {
             self.jobs.set(Rc::new(jobs));
+        }
+        if let Some(connections) = snapshot.connections {
+            self.connections.set(Rc::new(connections));
+        }
+        if let Some(sidebar) = snapshot.sidebar {
+            self.sidebar.set(Rc::new(sidebar));
         }
         if let Some(mut local) = snapshot.local {
             // Hold the user's just-picked engine until the backend reports it, so the radio does

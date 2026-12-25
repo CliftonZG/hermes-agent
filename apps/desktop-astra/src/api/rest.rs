@@ -8,7 +8,9 @@ use serde_json::{json, Value};
 use crate::api::backend::Endpoint;
 use crate::api::client::{ApiClient, ApiError, Method, Transport};
 use crate::api::http::HttpTransport;
-use crate::api::model::{Job, LocalModelsStatus, ModelCatalog, SessionSummary};
+use crate::api::model::{
+    GatewayConnections, Job, LocalModelsStatus, ModelCatalog, SessionSummary, SidebarSessions,
+};
 
 /// A change the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +140,10 @@ pub struct Snapshot {
     pub catalog: Option<ModelCatalog>,
     pub local: Option<LocalModelsStatus>,
     pub jobs: Option<Vec<Job>>,
+    /// The stored gateway connections (devices).
+    pub connections: Option<GatewayConnections>,
+    /// The sessions grouped by agent/profile for the sidebar tree.
+    pub sidebar: Option<SidebarSessions>,
     /// The outcome of a write, or why a read failed.
     pub notice: Option<Notice>,
 }
@@ -152,6 +158,10 @@ pub fn fetch<T: Transport>(client: &ApiClient<T>, with_catalog: bool) -> Snapsho
     let mut notice = None;
     // The session store answers 503 until the first chat starts the gateway; not worth a warning.
     let sessions = client.sessions().ok().map(|p| p.sessions);
+    // Like `sessions`, the connection and sidebar stores answer 503 until the gateway is up — a
+    // failure keeps the previous value silently rather than a notice on every poll.
+    let connections = client.connections().ok();
+    let sidebar = client.sidebar_sessions().ok();
     Snapshot {
         sessions,
         catalog: with_catalog
@@ -159,6 +169,8 @@ pub fn fetch<T: Transport>(client: &ApiClient<T>, with_catalog: bool) -> Snapsho
             .flatten(),
         local: read(client.local_status(), &mut notice),
         jobs: read(client.local_jobs(), &mut notice).map(|j| j.jobs),
+        connections,
+        sidebar,
         notice,
     }
 }

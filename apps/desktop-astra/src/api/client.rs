@@ -3,7 +3,10 @@
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
-use crate::api::model::{JobsResponse, LocalModelsStatus, ModelCatalog, SessionsResponse};
+use crate::api::model::{
+    GatewayConnections, JobsResponse, LocalModelsStatus, ModelCatalog, SessionsResponse,
+    SidebarSessions,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
@@ -85,6 +88,16 @@ impl<T: Transport> ApiClient<T> {
 
     pub fn local_jobs(&self) -> Result<JobsResponse, ApiError> {
         self.get("/api/local-models/jobs")
+    }
+
+    /// The stored gateway connections (devices).
+    pub fn connections(&self) -> Result<GatewayConnections, ApiError> {
+        self.get("/api/gateway-connections")
+    }
+
+    /// The sidebar sessions grouped by agent/profile (every profile).
+    pub fn sidebar_sessions(&self) -> Result<SidebarSessions, ApiError> {
+        self.get("/api/profiles/sessions/sidebar?recents_profile=all")
     }
 
     /// Send `body` to `path` with `method` and return the reply; an `{"ok": false}` body with a
