@@ -85,4 +85,8 @@ missing, what was added, the test that proves it.
   app shell, four feature areas (placeholder), reactive app root, native entry point. 14 tests.
   Three astra-ui gaps found and fixed (aria-selected, `impl View for ViewNode`, TestScene closure
   invocation).
-- [ ] API client increment (next)
+- [x] **API client increment** — typed models (`StatusResponse`, `LocalModelsStatus`) ported from
+  the TS types, a `Transport` seam with `ApiClient` and a hermetic `FakeTransport`, coarse
+  `ApiError` (transport / status / decode). 8 tests. REST request/response only; the gateway's
+  WebSocket canonical/prompt protocol (chat streaming) is a later increment.
+- [ ] Local Models pane — first pane to consume the API client (next)
