@@ -181,4 +181,13 @@ What a reviewer should know:
   implements `PromptTransport` and feeds `apply_stream_event` on the UI thread (same channel
   pattern as the refresh poller).
 - [ ] WebSocket transport implementing `PromptTransport` (needs a WS crate)
-- [ ] Native host (window lifecycle, tray, deep links, updater)
+- [~] **Native host — application menu** — `native` module: a declarative app menu (Hermes/File/
+  View with New Chat, per-pane navigation, Toggle Theme, Quit + accelerators), a pure
+  `intent_for_action` map to a `Send` `AppIntent`, and `apply_intent` that mutates signals on the
+  UI thread (navigate / toggle theme / reset chat / signal quit). Menu clicks arrive on a platform
+  thread, so they route through a channel the build closure drains (same pattern as the poller).
+  Install is macOS-only (astra-app's menu backend is macOS-only); the mapping/intent logic is
+  unit-tested on every platform (5 tests). macOS install path is signature-matched to astra-app but
+  not compile-verified in the Linux sandbox.
+- [ ] Tray icon, deep-link protocol handler, auto-updater (astra-app has `MacOsTray` /
+      `ProtocolRegistry` building blocks to build on)

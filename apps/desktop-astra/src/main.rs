@@ -7,9 +7,15 @@
 mod api;
 mod app;
 mod features;
+// The native menu is installed only on macOS (astra-app's menu backend is macOS-only), so its
+// surface reads as dead code when building for other platforms. It is fully live on macOS and
+// unit-tested on every platform.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod native;
 mod shell;
 mod theme;
 
+use std::sync::mpsc;
 use std::time::Duration;
 
 use api::client::ApiClient;
@@ -17,6 +23,7 @@ use api::http::HttpTransport;
 use api::refresh::{drain_latest, Poller};
 use app::{apply_snapshot, root_view, AppState, SESSIONS_LIMIT};
 use astra_app::{run_app, AppConfig};
+use native::{apply_intent, AppIntent};
 
 /// How often the background poller refreshes backend data.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -41,6 +48,13 @@ fn main() {
 
     // Start with the Hermes palette's tokens so widget painting (scroll surfaces, controls) matches
     // the app, not stock dark. Runtime theme flips go through set_app_theme in root_view.
+    // Native application menu. Clicks arrive on a platform thread, so the handler maps the action
+    // id to a Send AppIntent and sends it over a channel the build closure drains on the UI thread
+    // (menus can't touch the thread-local signals directly). macOS installs the NS menu bar; other
+    // platforms keep the channel wired (no-op until their menu backend lands).
+    let (intent_tx, intent_rx) = mpsc::channel::<AppIntent>();
+    install_native_menu(intent_tx);
+
     let config = AppConfig::default()
         .title("Hermes")
         .size(1180.0, 760.0)
@@ -56,6 +70,35 @@ fn main() {
                 apply_snapshot(snapshot, state);
             }
         }
+        // Apply any menu intents queued since the last frame.
+        while let Ok(intent) = intent_rx.try_recv() {
+            if apply_intent(intent, state) {
+                // Quit: run_app owns the event loop and exposes no exit hook, so exit the process.
+                std::process::exit(0);
+            }
+        }
         root_view(state)
     });
+}
+
+/// Install the native application menu and route its clicks into `intent_tx`. astra-app's menu
+/// backend is macOS-only today, so this is macOS-only; elsewhere the menu isn't installed (the
+/// channel stays idle) until other platform backends exist.
+#[cfg(target_os = "macos")]
+fn install_native_menu(intent_tx: mpsc::Sender<AppIntent>) {
+    astra_app::set_menu_action_handler(move |action_id| {
+        if let Some(intent) = native::intent_for_action(action_id) {
+            let _ = intent_tx.send(intent);
+        }
+    });
+    // SAFETY: called once on the main thread before the event loop starts, per the
+    // install_macos_menu_bar contract.
+    unsafe {
+        astra_app::install_macos_menu_bar("Hermes", &native::app_menu());
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_native_menu(_intent_tx: mpsc::Sender<AppIntent>) {
+    // No native menu backend on this platform yet; the app menu is macOS-only for now.
 }
