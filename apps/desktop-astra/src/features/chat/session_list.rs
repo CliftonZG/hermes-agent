@@ -185,6 +185,10 @@ pub(crate) fn session_menu(
             Box::new({
                 let id = id.clone();
                 move || {
+                    // No optimistic update to `sessions`/`sidebar` here: a pin only shows after the
+                    // next poll reconciles. This matches the pre-existing flat-list behaviour and
+                    // is not a regression; delete/rename update local state because the tab/title
+                    // must react instantly, whereas a pin only reorders on the next refresh.
                     write(crate::api::rest::Write::PinSession {
                         id: id.clone(),
                         pinned: !pinned,

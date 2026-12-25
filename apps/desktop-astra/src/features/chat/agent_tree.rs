@@ -2,8 +2,8 @@
 //! flat recency list as the default sidebar.
 //!
 //! The tree is built each frame from two AppState signals:
-//! * `state.connections` (`GET /api/gateway-connections`) gives the devices. The registry
-//!   `primary` (or a `kind == "local"` connection, or a synthetic fallback) is the local
+//! * `state.connections` (`GET /api/gateway-connections`) gives the devices. A `kind == "local"`
+//!   connection (else the registry `primary`, else a synthetic fallback) is the local
 //!   "This device" node whose children are the local agents; every other stored connection
 //!   appears as a sibling device node.
 //! * `state.sidebar` (`GET /api/profiles/sessions/sidebar`) gives the agents and their chats:
@@ -176,13 +176,24 @@ fn device_badge(connection: &GatewayConnection) -> String {
 /// agents and chats loaded from the sidebar); every other stored connection follows as a stubbed
 /// sibling.
 fn build(connections: &GatewayConnections, sidebar: &SidebarSessions) -> Vec<DeviceNode> {
-    // The local device is the registry primary, else a `local`-kind connection, else synthetic.
+    // "This device" must be the machine the app runs on, so prefer a `kind == "local"` connection
+    // and only fall back to the registry `primary` when none exists, else a synthetic node. A
+    // cloud/remote primary would otherwise render as "This device" with a globe glyph + online dot
+    // and collect the local sidebar chats; anchoring on the local kind keeps the label honest.
     let local = connections
         .connections
         .iter()
-        .find(|c| connections.is_primary(&c.id))
-        .or_else(|| connections.connections.iter().find(|c| c.kind == "local"));
+        .find(|c| c.kind == "local")
+        .or_else(|| {
+            connections
+                .connections
+                .iter()
+                .find(|c| connections.is_primary(&c.id))
+        });
     let local_conn_id = local.map(|c| c.id.as_str());
+    // NOTE: the node id embeds this connection id (`dev:<conn_id>`). Expand/collapse overrides are
+    // keyed on it, so if the anchor connection changes between polls a manual collapse resets to
+    // the default. Self-healing and rare for the one-local-box case; not worth stable ids here.
     let local_device = device_id(local_conn_id);
     let mut nodes = vec![DeviceNode {
         id: local_device.clone(),
@@ -495,5 +506,43 @@ mod tests {
         assert_eq!(devices[1].label, "RTX 5090 PC");
         assert!(devices[1].agents.is_empty());
         assert_eq!(devices[1].badge.as_deref(), Some("Remote"));
+    }
+
+    #[test]
+    fn a_cloud_primary_does_not_anchor_this_device_over_a_local_connection() {
+        // The registry names the cloud connection `primary`, but a separate local-kind connection
+        // exists. "This device" must anchor on the local one (cpu glyph, loaded agents), and the
+        // cloud primary must appear as a sibling, not as "This device" with a globe.
+        let connections = GatewayConnections {
+            primary: Some("cloud-1".into()),
+            connections: vec![
+                GatewayConnection {
+                    id: "cloud-1".into(),
+                    label: "Hermes Cloud".into(),
+                    kind: "cloud".into(),
+                    ..GatewayConnection::default()
+                },
+                GatewayConnection {
+                    id: "local-1".into(),
+                    label: "My Mac".into(),
+                    kind: "local".into(),
+                    ..GatewayConnection::default()
+                },
+            ],
+            ..GatewayConnections::default()
+        };
+        let devices = build(&connections, &sidebar_two_profiles());
+        assert_eq!(devices.len(), 2);
+        // The local-kind connection anchors "This device" and carries the local agents.
+        assert!(devices[0].local);
+        assert_eq!(devices[0].id, "dev:local-1");
+        assert_eq!(devices[0].glyph, "cpu");
+        assert_eq!(devices[0].agents.len(), 2);
+        // The cloud primary is a sibling with a globe glyph and a neutral badge, not "This device".
+        assert!(!devices[1].local);
+        assert_eq!(devices[1].label, "Hermes Cloud");
+        assert_eq!(devices[1].glyph, "globe");
+        assert_eq!(devices[1].badge.as_deref(), Some("Cloud"));
+        assert!(devices[1].agents.is_empty());
     }
 }
