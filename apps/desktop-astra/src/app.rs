@@ -11,7 +11,7 @@ use astra::prelude::*;
 use astra::reactive::CxSignal;
 use astra::widgets::{request_scroll_offset, View, ViewNode};
 
-use crate::api::gateway::{Command, Event};
+use crate::api::gateway::{Command, Event, Routed};
 use crate::api::model::{Job, LocalModelsStatus, ModelCatalog, SessionSummary};
 use crate::api::rest::{Notice, Snapshot, Write};
 use crate::design::{self, DesignSystem, Mode, Prefs, Theme};
@@ -380,7 +380,10 @@ impl AppState {
                 self.start_local();
             }
         } else {
-            command(Command::Submit { text });
+            command(Command::Submit {
+                session: self.chat.get().session.clone(),
+                text,
+            });
         }
     }
 
@@ -393,7 +396,9 @@ impl AppState {
             });
             return;
         }
-        command(Command::Interrupt);
+        command(Command::Interrupt {
+            session: self.chat.get().session.clone(),
+        });
     }
 
     pub fn answer(self, id: String, result: serde_json::Value) {
@@ -411,6 +416,19 @@ impl AppState {
         let here = self.destination.get();
         self.new_chat();
         self.destination.set(here);
+    }
+
+    /// Apply a routed event from the gateway. FEAT-002 will route `routed.session` to its own tab;
+    /// for now there is a single open chat, so a session-scoped event is applied to it only when it
+    /// is the open one, and connection-global events (`session == None`) always apply.
+    pub fn apply_routed(self, routed: Routed) {
+        let Routed { session, event } = routed;
+        if let Some(session) = &session {
+            if self.chat.get().session.as_deref() != Some(session.as_str()) {
+                return;
+            }
+        }
+        self.apply_event(event);
     }
 
     pub fn apply_event(self, event: Event) {
@@ -448,11 +466,12 @@ impl AppState {
             self.local.set(Some(Rc::new(local)));
             if running {
                 if let Some(text) = self.chat.get().waiting_for_local.clone() {
+                    let session = self.chat.get().session.clone();
                     self.update_chat(|chat| {
                         chat.waiting_for_local = None;
                         chat.activity = "Sending…".into();
                     });
-                    command(Command::Submit { text });
+                    command(Command::Submit { session, text });
                 }
             } else if !self.warmed.get()
                 && enabled

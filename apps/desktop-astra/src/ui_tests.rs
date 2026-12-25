@@ -149,11 +149,15 @@ fn send_submits_the_typed_text_and_becomes_stop() {
     assert_eq!(
         ui.commands.try_recv(),
         Ok(Command::Submit {
+            session: None,
             text: "hello".into()
         })
     );
     ui.click("Stop");
-    assert_eq!(ui.commands.try_recv(), Ok(Command::Interrupt));
+    assert_eq!(
+        ui.commands.try_recv(),
+        Ok(Command::Interrupt { session: None })
+    );
 }
 
 #[test]
@@ -185,6 +189,7 @@ fn a_starter_prompt_sends_itself_and_shows_the_working_row() {
     assert_eq!(
         ui.commands.try_recv(),
         Ok(Command::Submit {
+            session: None,
             text: prompt.into()
         })
     );
@@ -331,6 +336,7 @@ fn a_message_to_a_stopped_local_model_starts_it_and_sends_once_it_is_up() {
     assert_eq!(
         ui.commands.try_recv(),
         Ok(Command::Submit {
+            session: None,
             text: "hello".into()
         })
     );

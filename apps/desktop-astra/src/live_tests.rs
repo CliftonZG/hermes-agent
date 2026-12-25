@@ -15,14 +15,14 @@ use crate::features::chat::{composer, Connection};
 struct Live {
     state: AppState,
     scene: TestScene,
-    events: mpsc::Receiver<crate::api::gateway::Event>,
+    events: mpsc::Receiver<crate::api::gateway::Routed>,
     snapshots: mpsc::Receiver<crate::api::rest::Snapshot>,
 }
 
 impl Live {
     fn frame(&mut self) {
         while let Ok(event) = self.events.try_recv() {
-            self.state.apply_event(event);
+            self.state.apply_routed(event);
         }
         while let Ok(snapshot) = self.snapshots.try_recv() {
             self.state.apply_snapshot(snapshot);

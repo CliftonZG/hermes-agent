@@ -4,6 +4,12 @@
 //! chat is: `session.create` (or `session.resume`) → `prompt.submit` → `event` notifications of
 //! type `message.start` / `message.delta` / `message.complete`. The backend may also send its own
 //! requests (approval, clarify) that must be answered with the same id.
+//!
+//! Several chats run at once. [`Protocol`] keeps every open chat *live*: events for any live
+//! session are emitted (not dropped), each paired with the session it belongs to so the UI can
+//! route it to the right tab. A session is identified to the UI by its *stored* id (stable across
+//! resume); events carry that stored id in [`Routed::session`]. Connection-global events (setup,
+//! connected, disconnected) carry no session (`None`).
 
 use std::collections::HashMap;
 
@@ -17,13 +23,19 @@ pub enum Command {
         stored_id: String,
     },
     Submit {
+        /// The chat to send to by its stored id, or `None` to create a new chat and send into it.
+        session: Option<String>,
         text: String,
     },
     Respond {
         id: String,
         result: Value,
     },
-    Interrupt,
+    Interrupt {
+        /// The chat to interrupt by its stored id, or `None` for the most recent create still in
+        /// flight.
+        session: Option<String>,
+    },
     /// Try first-run setup again after it failed.
     RetrySetup,
 }
@@ -138,24 +150,67 @@ pub enum Event {
     Error(String),
 }
 
+/// An [`Event`] paired with the chat it belongs to.
+///
+/// `session` is the stored id of the chat the event routes to, or `None` for connection-global
+/// events (setup, connected, disconnected) that belong to no single chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Routed {
+    pub session: Option<String>,
+    pub event: Event,
+}
+
+impl Routed {
+    /// A connection-global event that belongs to no single chat.
+    fn global(event: Event) -> Self {
+        Self {
+            session: None,
+            event,
+        }
+    }
+
+    /// An event routed to the chat with stored id `session`.
+    fn to(session: &str, event: Event) -> Self {
+        Self {
+            session: Some(session.to_owned()),
+            event,
+        }
+    }
+}
+
+impl From<Event> for Routed {
+    fn from(event: Event) -> Self {
+        Routed::global(event)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Pending {
-    Create { then_submit: Option<String> },
+    Create {
+        /// Text to submit in order once the session id arrives; the first is the message that
+        /// triggered the create, the rest were typed while it was in flight.
+        queued: Vec<String>,
+    },
     Resume,
     Submit,
     Other,
 }
 
-/// Connection state: the live session and the calls awaiting a reply.
+/// Connection state: the live sessions and the calls awaiting a reply.
 #[derive(Default)]
 pub struct Protocol {
     next_id: u64,
     pending: HashMap<String, Pending>,
-    live: Option<String>,
-    stored: Option<String>,
-    /// A message typed while `session.create` was still in flight.
-    creating: bool,
-    queued: Vec<String>,
+    /// Live chats, keyed by stored id → runtime `session_id`. "Live" means events for it are
+    /// emitted rather than dropped.
+    live: HashMap<String, String>,
+    /// Reverse of [`Self::live`]: runtime `session_id` → stored id, for routing inbound events.
+    by_live: HashMap<String, String>,
+    /// Sessions to resume on reconnect (their stored ids).
+    stored: Vec<String>,
+    /// Pending `session.create` request ids, oldest first. A `Submit { session: None }` queues
+    /// onto the newest one; each create flushes only its own queued text.
+    creates: Vec<String>,
 }
 
 fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -174,14 +229,15 @@ impl Protocol {
     /// to ask this client for approvals.
     pub fn on_connect(&mut self) -> Vec<String> {
         self.pending.clear();
-        self.live = None;
-        self.creating = false;
+        self.live.clear();
+        self.by_live.clear();
+        self.creates.clear();
         let mut frames = vec![self.call(
             "client.capabilities",
             json!({"server_requests": true}),
             Pending::Other,
         )];
-        if let Some(stored) = self.stored.clone() {
+        for stored in self.stored.clone() {
             frames.push(self.resume(&stored));
         }
         frames
@@ -203,54 +259,87 @@ impl Protocol {
         )
     }
 
+    /// Start a `session.create`, with `text` as its first message to submit once it opens.
+    fn create(&mut self, text: String) -> String {
+        self.next_id += 1;
+        let id = format!("desk-{}", self.next_id);
+        self.pending
+            .insert(id.clone(), Pending::Create { queued: vec![text] });
+        self.creates.push(id.clone());
+        json!({"jsonrpc": "2.0", "id": id, "method": "session.create",
+            "params": {"source": "desktop"}})
+        .to_string()
+    }
+
+    /// Queue `text` onto the newest in-flight create, returning `true` when one was waiting.
+    fn queue_onto_newest_create(&mut self, text: &str) -> bool {
+        let Some(id) = self.creates.last() else {
+            return false;
+        };
+        if let Some(Pending::Create { queued }) = self.pending.get_mut(id) {
+            queued.push(text.to_owned());
+            return true;
+        }
+        false
+    }
+
     pub fn on_command(&mut self, command: Command) -> Vec<String> {
         match command {
-            Command::NewChat => {
-                self.live = None;
-                self.stored = None;
-                self.creating = false;
-                self.queued.clear();
-                Vec::new()
-            }
+            // Opening a new chat no longer tears down the live ones; the create happens when the
+            // first message is sent (or by `Open` for an existing chat).
+            Command::NewChat => Vec::new(),
             Command::RetrySetup => Vec::new(),
             Command::Open { stored_id } => {
-                self.live = None;
-                self.stored = Some(stored_id.clone());
+                if !self.stored.contains(&stored_id) {
+                    self.stored.push(stored_id.clone());
+                }
                 vec![self.resume(&stored_id)]
             }
-            Command::Submit { text } => match self.live.clone() {
-                Some(live) => vec![self.submit(&live, &text)],
-                None if self.creating || self.stored.is_some() => {
-                    self.queued.push(text);
-                    Vec::new()
-                }
+            Command::Submit { session, text } => match session {
+                // An existing chat: submit to its live session, or queue until its resume lands.
+                Some(stored) => match self.live.get(&stored).cloned() {
+                    Some(live) => vec![self.submit(&live, &text)],
+                    None => {
+                        if !self.queue_onto_newest_create(&text) {
+                            // Resume in flight (or unknown): remember it to resume and queue.
+                            if !self.stored.contains(&stored) {
+                                self.stored.push(stored.clone());
+                            }
+                        }
+                        Vec::new()
+                    }
+                },
+                // The new-chat path: queue onto the pending create, or start one.
                 None => {
-                    self.creating = true;
-                    vec![self.call(
-                        "session.create",
-                        json!({"source": "desktop"}),
-                        Pending::Create {
-                            then_submit: Some(text),
-                        },
-                    )]
+                    if self.queue_onto_newest_create(&text) {
+                        Vec::new()
+                    } else {
+                        vec![self.create(text)]
+                    }
                 }
             },
             Command::Respond { id, result } => {
                 vec![json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()]
             }
-            Command::Interrupt => match self.live.clone() {
-                Some(live) => vec![self.call(
-                    "session.interrupt",
-                    json!({"session_id": live}),
-                    Pending::Other,
-                )],
-                None => Vec::new(),
-            },
+            Command::Interrupt { session } => {
+                let live = match session {
+                    Some(stored) => self.live.get(&stored).cloned(),
+                    None => None,
+                };
+                match live {
+                    Some(live) => vec![self.call(
+                        "session.interrupt",
+                        json!({"session_id": live}),
+                        Pending::Other,
+                    )],
+                    None => Vec::new(),
+                }
+            }
         }
     }
 
-    /// Handle one inbound frame, returning events for the UI and frames to send back.
-    pub fn on_frame(&mut self, raw: &str) -> (Vec<Event>, Vec<String>) {
+    /// Handle one inbound frame, returning routed events for the UI and frames to send back.
+    pub fn on_frame(&mut self, raw: &str) -> (Vec<Routed>, Vec<String>) {
         let Ok(frame) = serde_json::from_str::<Value>(raw) else {
             return (Vec::new(), Vec::new());
         };
@@ -267,24 +356,27 @@ impl Protocol {
             return (Vec::new(), Vec::new());
         };
         if let Some(error) = frame.get("error") {
-            if matches!(pending, Pending::Create { .. }) {
-                self.creating = false;
+            if let Pending::Create { .. } = pending {
+                self.creates.retain(|c| c != id);
             }
             return (
-                vec![Event::Error(str_of(error, "message").to_owned())],
+                vec![Routed::global(Event::Error(
+                    str_of(error, "message").to_owned(),
+                ))],
                 Vec::new(),
             );
         }
         let result = frame.get("result").cloned().unwrap_or(Value::Null);
         match pending {
-            Pending::Create { then_submit } => {
-                // `NewChat` while this was in flight abandons it.
-                if !self.creating {
+            Pending::Create { queued } => {
+                // A create abandoned (e.g. by a reconnect clearing `creates`) drops its reply.
+                if !self.creates.iter().any(|c| c == id) {
                     return (Vec::new(), Vec::new());
                 }
-                self.opened(&result, then_submit, false)
+                self.creates.retain(|c| c != id);
+                self.opened(&result, queued, false)
             }
-            Pending::Resume => self.opened(&result, None, true),
+            Pending::Resume => self.opened(&result, Vec::new(), true),
             Pending::Submit | Pending::Other => (Vec::new(), Vec::new()),
         }
     }
@@ -292,19 +384,21 @@ impl Protocol {
     fn opened(
         &mut self,
         result: &Value,
-        first: Option<String>,
+        queued: Vec<String>,
         history: bool,
-    ) -> (Vec<Event>, Vec<String>) {
-        self.creating = false;
+    ) -> (Vec<Routed>, Vec<String>) {
         let live = str_of(result, "session_id").to_owned();
         let stored = match str_of(result, "stored_session_id") {
             "" => live.clone(),
             s => s.to_owned(),
         };
-        self.live = Some(live.clone());
-        self.stored = Some(stored.clone());
+        self.live.insert(stored.clone(), live.clone());
+        self.by_live.insert(live.clone(), stored.clone());
+        if !self.stored.contains(&stored) {
+            self.stored.push(stored.clone());
+        }
         let mut frames = Vec::new();
-        for text in first.into_iter().chain(std::mem::take(&mut self.queued)) {
+        for text in queued {
             frames.push(self.submit(&live, &text));
         }
         let mut events = Vec::new();
@@ -316,10 +410,13 @@ impl Protocol {
                 .flatten()
                 .filter_map(history_message)
                 .collect();
-            events.push(Event::Opened {
-                stored_id: stored,
-                messages,
-            });
+            events.push(Routed::to(
+                &stored,
+                Event::Opened {
+                    stored_id: stored.clone(),
+                    messages,
+                },
+            ));
             for open in result
                 .get("open_requests")
                 .and_then(Value::as_array)
@@ -327,43 +424,48 @@ impl Protocol {
                 .flatten()
             {
                 let params = open.get("params").cloned().unwrap_or(Value::Null);
-                events.extend(
-                    ask(str_of(open, "id"), str_of(open, "method"), &params).map(Event::Ask),
-                );
+                if let Some(ask) = ask(str_of(open, "id"), str_of(open, "method"), &params) {
+                    events.push(Routed::to(&stored, Event::Ask(ask)));
+                }
             }
         }
         (events, frames)
     }
 
-    fn on_event(&mut self, params: &Value) -> Vec<Event> {
+    fn on_event(&mut self, params: &Value) -> Vec<Routed> {
         let kind = str_of(params, "type");
         let payload = params.get("payload").cloned().unwrap_or(Value::Null);
         if kind == "request.cancel" {
-            return vec![Event::AskClosed(str_of(&payload, "id").to_owned())];
+            // Cancels are global: an open card is matched by its id wherever it lives.
+            return vec![Routed::global(Event::AskClosed(
+                str_of(&payload, "id").to_owned(),
+            ))];
         }
-        if self.live.as_deref() != Some(str_of(params, "session_id")) {
+        // Route by the event's session: emit only for a live chat, tagged with its stored id.
+        let Some(stored) = self.by_live.get(str_of(params, "session_id")).cloned() else {
             return Vec::new();
-        }
+        };
         let text = str_of(&payload, "text").to_owned();
-        match kind {
-            "message.start" => vec![Event::ReplyStarted],
-            "message.delta" if !text.is_empty() => vec![Event::Delta(text)],
-            "message.complete" => vec![Event::ReplyDone {
+        let event = match kind {
+            "message.start" => Event::ReplyStarted,
+            "message.delta" if !text.is_empty() => Event::Delta(text),
+            "message.complete" => Event::ReplyDone {
                 text,
                 failed: str_of(&payload, "status") == "error",
-            }],
-            "thinking.delta" | "status.update" => vec![Event::Activity(text)],
-            "tool.start" => vec![Event::ToolStart(ToolCall::start(&payload))],
-            "tool.complete" => vec![Event::ToolComplete(ToolCall::complete(&payload))],
-            "error" => vec![Event::Error(str_of(&payload, "message").to_owned())],
-            _ => Vec::new(),
-        }
+            },
+            "thinking.delta" | "status.update" => Event::Activity(text),
+            "tool.start" => Event::ToolStart(ToolCall::start(&payload)),
+            "tool.complete" => Event::ToolComplete(ToolCall::complete(&payload)),
+            "error" => Event::Error(str_of(&payload, "message").to_owned()),
+            _ => return Vec::new(),
+        };
+        vec![Routed::to(&stored, event)]
     }
 
-    fn on_request(&mut self, id: &str, method: &str, params: &Value) -> (Vec<Event>, Vec<String>) {
-        if self.live.as_deref() == Some(str_of(params, "session_id")) {
+    fn on_request(&mut self, id: &str, method: &str, params: &Value) -> (Vec<Routed>, Vec<String>) {
+        if let Some(stored) = self.by_live.get(str_of(params, "session_id")).cloned() {
             if let Some(ask) = ask(id, method, params) {
-                return (vec![Event::Ask(ask)], Vec::new());
+                return (vec![Routed::to(&stored, Event::Ask(ask))], Vec::new());
             }
         }
         let refusal = json!({"jsonrpc": "2.0", "id": id,
@@ -467,16 +569,21 @@ mod tests {
         .to_string()
     }
 
+    /// Submit with no session: the new-chat path.
+    fn fresh(text: &str) -> Command {
+        Command::Submit {
+            session: None,
+            text: text.into(),
+        }
+    }
+
     #[test]
     fn a_first_message_creates_the_session_then_submits_it() {
         let mut p = Protocol::default();
-        let create = p.on_command(Command::Submit { text: "hi".into() });
+        let create = p.on_command(fresh("hi"));
         assert_eq!(value(&create[0])["method"], "session.create");
-        assert!(p
-            .on_command(Command::Submit {
-                text: "again".into()
-            })
-            .is_empty());
+        // A message typed while the create is in flight queues onto that same create.
+        assert!(p.on_command(fresh("again")).is_empty());
         let (_, frames) = p.on_frame(&reply(
             &create[0],
             json!({"session_id": "s1", "stored_session_id": "s1"}),
@@ -491,10 +598,13 @@ mod tests {
     #[test]
     fn reply_events_are_read_from_the_event_envelope_for_the_live_session_only() {
         let mut p = Protocol::default();
-        let create = p.on_command(Command::Submit { text: "hi".into() });
+        let create = p.on_command(fresh("hi"));
         p.on_frame(&reply(&create[0], json!({"session_id": "s1"})));
         let delta = |sid| event(sid, "message.delta", json!({"text": "He", "segment": 0}));
-        assert_eq!(p.on_frame(&delta("s1")).0, [Event::Delta("He".into())]);
+        assert_eq!(
+            p.on_frame(&delta("s1")).0,
+            [Routed::to("s1", Event::Delta("He".into()))]
+        );
         assert!(p.on_frame(&delta("other")).0.is_empty());
         let done = event(
             "s1",
@@ -503,17 +613,20 @@ mod tests {
         );
         assert_eq!(
             p.on_frame(&done).0,
-            [Event::ReplyDone {
-                text: "Hello".into(),
-                failed: false
-            }]
+            [Routed::to(
+                "s1",
+                Event::ReplyDone {
+                    text: "Hello".into(),
+                    failed: false
+                }
+            )]
         );
     }
 
     #[test]
     fn tool_start_and_complete_become_tool_events() {
         let mut p = Protocol::default();
-        let create = p.on_command(Command::Submit { text: "hi".into() });
+        let create = p.on_command(fresh("hi"));
         p.on_frame(&reply(&create[0], json!({"session_id": "s1"})));
         let start = event(
             "s1",
@@ -521,7 +634,11 @@ mod tests {
             json!({"tool_id": "t1", "name": "bash", "context": "ls -la", "args": {}}),
         );
         match &p.on_frame(&start).0[..] {
-            [Event::ToolStart(call)] => {
+            [Routed {
+                session: Some(sid),
+                event: Event::ToolStart(call),
+            }] => {
+                assert_eq!(sid, "s1");
                 assert_eq!(
                     (call.id.as_str(), call.name.as_str(), call.context.as_str()),
                     ("t1", "bash", "ls -la")
@@ -537,7 +654,11 @@ mod tests {
                    "result": "file.txt", "is_error": false}),
         );
         match &p.on_frame(&done).0[..] {
-            [Event::ToolComplete(call)] => {
+            [Routed {
+                session: Some(sid),
+                event: Event::ToolComplete(call),
+            }] => {
+                assert_eq!(sid, "s1");
                 assert_eq!(call.id, "t1");
                 assert_eq!(call.result, "file.txt");
                 assert_eq!(call.error, Some(false));
@@ -561,26 +682,29 @@ mod tests {
         ));
         assert_eq!(
             events,
-            [Event::Opened {
-                stored_id: "s9".into(),
-                messages: vec![
-                    HistoryMessage {
-                        user: true,
-                        text: "q".into()
-                    },
-                    HistoryMessage {
-                        user: false,
-                        text: "a".into()
-                    }
-                ]
-            }]
+            [Routed::to(
+                "s9",
+                Event::Opened {
+                    stored_id: "s9".into(),
+                    messages: vec![
+                        HistoryMessage {
+                            user: true,
+                            text: "q".into()
+                        },
+                        HistoryMessage {
+                            user: false,
+                            text: "a".into()
+                        }
+                    ]
+                }
+            )]
         );
     }
 
     #[test]
     fn approvals_surface_and_unknown_requests_are_declined() {
         let mut p = Protocol::default();
-        let create = p.on_command(Command::Submit { text: "hi".into() });
+        let create = p.on_command(fresh("hi"));
         p.on_frame(&reply(&create[0], json!({"session_id": "s1"})));
         let request = |method| {
             json!({"jsonrpc": "2.0", "id": "srq-1", "method": method,
@@ -588,9 +712,14 @@ mod tests {
             .to_string()
         };
         let (events, _) = p.on_frame(&request("approval"));
-        let Event::Ask(card) = &events[0] else {
+        let [Routed {
+            session: Some(sid),
+            event: Event::Ask(card),
+        }] = &events[..]
+        else {
             panic!("{events:?}")
         };
+        assert_eq!(sid, "s1");
         assert_eq!(
             card.options[0],
             ("Allow once".into(), json!({"choice": "once"}))
@@ -598,5 +727,122 @@ mod tests {
         let (events, frames) = p.on_frame(&request("sudo"));
         assert!(events.is_empty());
         assert_eq!(value(&frames[0])["error"]["code"], -32601);
+    }
+
+    // ── multi-live routing (would fail under the old single-live drop-guard) ──────────────────
+
+    #[test]
+    fn two_sessions_are_live_at_once() {
+        let mut p = Protocol::default();
+        // One chat created, one resumed; both become live.
+        let create = p.on_command(fresh("hi a"));
+        p.on_frame(&reply(&create[0], json!({"session_id": "a"})));
+        let resume = p.on_command(Command::Open {
+            stored_id: "b".into(),
+        });
+        p.on_frame(&reply(
+            &resume[0],
+            json!({"session_id": "b", "messages": []}),
+        ));
+        // Events for either chat are emitted, tagged with the right session.
+        let da = event("a", "message.delta", json!({"text": "A"}));
+        let db = event("b", "message.delta", json!({"text": "B"}));
+        assert_eq!(
+            p.on_frame(&da).0,
+            [Routed::to("a", Event::Delta("A".into()))]
+        );
+        assert_eq!(
+            p.on_frame(&db).0,
+            [Routed::to("b", Event::Delta("B".into()))]
+        );
+    }
+
+    #[test]
+    fn deltas_for_two_live_sessions_are_both_emitted_tagged() {
+        let mut p = Protocol::default();
+        let ca = p.on_command(fresh("a"));
+        p.on_frame(&reply(&ca[0], json!({"session_id": "a"})));
+        let cb = p.on_command(fresh("b"));
+        p.on_frame(&reply(&cb[0], json!({"session_id": "b"})));
+        // Neither is dropped: a background tab keeps streaming.
+        assert_eq!(
+            p.on_frame(&event("a", "message.delta", json!({"text": "x"})))
+                .0,
+            [Routed::to("a", Event::Delta("x".into()))]
+        );
+        assert_eq!(
+            p.on_frame(&event("b", "message.delta", json!({"text": "y"})))
+                .0,
+            [Routed::to("b", Event::Delta("y".into()))]
+        );
+    }
+
+    #[test]
+    fn an_event_for_a_non_live_session_is_dropped() {
+        let mut p = Protocol::default();
+        let create = p.on_command(fresh("hi"));
+        p.on_frame(&reply(&create[0], json!({"session_id": "a"})));
+        // "ghost" was never created or resumed, so its events are dropped.
+        assert!(p
+            .on_frame(&event("ghost", "message.delta", json!({"text": "z"})))
+            .0
+            .is_empty());
+    }
+
+    #[test]
+    fn concurrent_creates_flush_only_their_own_queued_text_in_order() {
+        let mut p = Protocol::default();
+        // First create in flight; queue "a2" onto it.
+        let ca = p.on_command(fresh("a1"));
+        assert!(p.on_command(fresh("a2")).is_empty());
+        // Second create started (while the first is still in flight); queue "b2" onto it.
+        p.pending.insert(
+            "force".into(),
+            Pending::Create {
+                queued: vec!["b1".into()],
+            },
+        );
+        p.creates.push("force".into());
+        assert!(p.on_command(fresh("b2")).is_empty());
+        // The second create resolves first: it flushes ONLY its own text, in order.
+        let reply_b = json!({"jsonrpc": "2.0", "id": "force",
+            "result": {"session_id": "b"}})
+        .to_string();
+        let (_, frames_b) = p.on_frame(&reply_b);
+        let texts_b: Vec<_> = frames_b
+            .iter()
+            .map(|f| value(f)["params"]["text"].clone())
+            .collect();
+        assert_eq!(texts_b, [json!("b1"), json!("b2")]);
+        // Then the first create resolves and flushes only ITS text.
+        let (_, frames_a) = p.on_frame(&reply(&ca[0], json!({"session_id": "a"})));
+        let texts_a: Vec<_> = frames_a
+            .iter()
+            .map(|f| value(f)["params"]["text"].clone())
+            .collect();
+        assert_eq!(texts_a, [json!("a1"), json!("a2")]);
+    }
+
+    #[test]
+    fn an_approval_tags_its_ask_with_the_right_session() {
+        let mut p = Protocol::default();
+        let ca = p.on_command(fresh("a"));
+        p.on_frame(&reply(&ca[0], json!({"session_id": "a"})));
+        let cb = p.on_command(fresh("b"));
+        p.on_frame(&reply(&cb[0], json!({"session_id": "b"})));
+        // An approval for session "b" lands tagged for "b", not "a".
+        let request = json!({"jsonrpc": "2.0", "id": "srq-9", "method": "approval",
+            "params": {"session_id": "b", "command": "rm -r x"}})
+        .to_string();
+        let (events, _) = p.on_frame(&request);
+        let [Routed {
+            session: Some(sid),
+            event: Event::Ask(card),
+        }] = &events[..]
+        else {
+            panic!("{events:?}")
+        };
+        assert_eq!(sid, "b");
+        assert_eq!(card.id, "srq-9");
     }
 }

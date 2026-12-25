@@ -9,7 +9,7 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 use crate::api::backend::{connect_or_launch, BackendProcess, Endpoint};
-use crate::api::gateway::{Command, Event, Protocol};
+use crate::api::gateway::{Command, Event, Protocol, Routed};
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
@@ -18,15 +18,18 @@ type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 pub fn spawn(
     process: BackendProcess,
     commands: Receiver<Command>,
-    events: Sender<Event>,
+    events: Sender<Routed>,
     endpoint: Sender<Endpoint>,
     wake: fn(),
 ) {
     std::thread::spawn(move || {
-        let emit = |event| {
-            let _ = events.send(event);
+        // Session-scoped events go out tagged; connection-global lines (setup, connected,
+        // disconnected) go out with no session via `emit`.
+        let route = |routed: Routed| {
+            let _ = events.send(routed);
             wake();
         };
+        let emit = |event: Event| route(event.into());
         // Setup failures wait for a retry from the setup screen instead of ending the thread.
         let mut target = loop {
             match connect_or_launch(&process, &|line| emit(Event::Setup(line))) {
@@ -51,7 +54,7 @@ pub fn spawn(
                 Ok(mut socket) => {
                     emit(Event::Connected);
                     restarts = 0;
-                    match pump(&mut socket, &mut protocol, &commands, &emit) {
+                    match pump(&mut socket, &mut protocol, &commands, &route) {
                         Ok(()) => return,
                         Err(message) => emit(Event::Disconnected(message)),
                     }
@@ -124,7 +127,7 @@ fn pump(
     socket: &mut Socket,
     protocol: &mut Protocol,
     commands: &Receiver<Command>,
-    emit: &dyn Fn(Event),
+    route: &dyn Fn(Routed),
 ) -> Result<(), String> {
     let send = |socket: &mut Socket, frames: Vec<String>| {
         frames
@@ -144,7 +147,7 @@ fn pump(
         match socket.read() {
             Ok(Message::Text(text)) => {
                 let (events, frames) = protocol.on_frame(&text);
-                events.into_iter().for_each(emit);
+                events.into_iter().for_each(route);
                 send(socket, frames)?;
             }
             Ok(Message::Close(_)) => return Err("the backend closed the connection".into()),

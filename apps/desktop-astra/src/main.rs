@@ -65,7 +65,7 @@ fn main() {
     let backend = process.clone();
     run_app(config, move || {
         while let Ok(event) = events.try_recv() {
-            state.apply_event(event);
+            state.apply_routed(event);
         }
         while let Ok(snapshot) = snapshots.try_recv() {
             state.apply_snapshot(snapshot);
