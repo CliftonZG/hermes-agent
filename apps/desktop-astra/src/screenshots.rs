@@ -13,7 +13,8 @@ use astra_text::{FontStyle, TextEngine};
 
 use crate::api::gateway::{Ask, Event, ToolCall};
 use crate::api::model::{
-    EngineInfo, Job, LocalModelsStatus, ModelCatalog, Provider, SessionSummary, StagedModel,
+    EngineInfo, GatewayConnection, GatewayConnections, Job, LocalModelsStatus, ModelCatalog,
+    Provider, SessionSummary, SidebarSessions, SidebarSlice, StagedModel,
 };
 use crate::app::{root_view, AppState};
 use crate::design::{FontSlot, Mode};
@@ -101,6 +102,47 @@ fn connected(mode: Mode) -> AppState {
             ..SessionSummary::default()
         },
     ]));
+    // The agents/devices tree: a primary local device plus one saved remote device, and sidebar
+    // recents tagged with 2-3 profile handles (each agent holding a couple of chats).
+    state.connections.set(Rc::new(GatewayConnections {
+        version: Some(3),
+        primary: Some("local-1".into()),
+        connections: vec![
+            GatewayConnection {
+                id: "local-1".into(),
+                label: "My Mac".into(),
+                url: "http://127.0.0.1:8873".into(),
+                kind: "local".into(),
+                ..GatewayConnection::default()
+            },
+            GatewayConnection {
+                id: "remote-1".into(),
+                label: "RTX 5090 PC".into(),
+                url: "https://rig.example".into(),
+                kind: "remote".into(),
+                ..GatewayConnection::default()
+            },
+        ],
+    }));
+    let tagged = |id: &str, title: &str, profile: &str, age_days: f64| SessionSummary {
+        id: id.into(),
+        title: Some(title.into()),
+        message_count: 4,
+        last_active: Some(now() - age_days * 86_400.0),
+        profile: Some(profile.into()),
+        ..SessionSummary::default()
+    };
+    state.sidebar.set(Rc::new(SidebarSessions {
+        recents: SidebarSlice {
+            sessions: vec![
+                tagged("s1", "Plan the release notes", "Hermes", 0.0),
+                tagged("t1", "Draft the launch tweet", "Hermes", 0.1),
+                tagged("t2", "Triage inbox", "henrybot", 0.2),
+                tagged("t3", "Summarise the standup", "henrybot", 1.0),
+                tagged("t4", "Review the RFC", "claudey", 2.0),
+            ],
+        },
+    }));
     state.catalog.set(Rc::new(ModelCatalog {
         providers: vec![
             Provider {
@@ -171,6 +213,13 @@ fn screenshots() {
 
     let state = connected(Mode::Dark);
     shoot("chat-empty", state);
+
+    // The agents/devices tree sidebar (dark). The local device and its agents are expanded by
+    // default, so the PNG shows the device node, agent nodes, and chat leaves (with the
+    // cpu/globe/user/message/chevron glyphs). Force a remote device's placeholder open too.
+    let state = connected(Mode::Dark);
+    crate::features::chat::agent_tree::expand_for_screenshot("dev:remote-1");
+    shoot("agents-tree", state);
 
     let state = connected(Mode::Dark);
     state.menu_session.set(Some("s1".into()));

@@ -447,6 +447,11 @@ impl AppState {
             .cloned()
             .collect();
         self.sessions.set(Rc::new(remaining));
+        // Also drop it from the sidebar tree's recents so the agents/devices tree reflects the
+        // deletion at once (the tree renders from `sidebar`, not `sessions`).
+        let mut sidebar = (*self.sidebar.get()).clone();
+        sidebar.recents.sessions.retain(|s| s.id != id);
+        self.sidebar.set(Rc::new(sidebar));
         write(Write::DeleteSession(id));
     }
 
@@ -462,22 +467,22 @@ impl AppState {
         if title.is_empty() {
             return;
         }
-        // Reflect the new title immediately.
-        let updated: Vec<_> = self
-            .sessions
-            .get()
-            .iter()
-            .map(|s| {
-                if s.id == id {
-                    let mut s = s.clone();
-                    s.title = Some(title.clone());
-                    s
-                } else {
-                    s.clone()
-                }
-            })
-            .collect();
+        // Reflect the new title immediately, in both the flat list and the sidebar tree's recents
+        // (the agents/devices tree renders from `sidebar`).
+        let retitle = |s: &SessionSummary| {
+            if s.id == id {
+                let mut s = s.clone();
+                s.title = Some(title.clone());
+                s
+            } else {
+                s.clone()
+            }
+        };
+        let updated: Vec<_> = self.sessions.get().iter().map(retitle).collect();
         self.sessions.set(Rc::new(updated));
+        let mut sidebar = (*self.sidebar.get()).clone();
+        sidebar.recents.sessions = sidebar.recents.sessions.iter().map(retitle).collect();
+        self.sidebar.set(Rc::new(sidebar));
         write(Write::RenameSession { id, title });
     }
 

@@ -1,6 +1,7 @@
 //! Chat: the conversation list panel, and the stage with the transcript, the agent's questions
 //! and the composer.
 
+pub mod agent_tree;
 pub mod anim;
 pub mod composer;
 pub mod markdown;
@@ -10,7 +11,7 @@ pub mod tabs;
 pub mod tool_card;
 pub mod transcript;
 
-pub use session_list::panel;
+pub use agent_tree::panel;
 pub use state::{ChatState, Connection, Message};
 
 use astra::prelude::*;

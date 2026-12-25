@@ -9,9 +9,15 @@ use crate::app::{write, AppState};
 use crate::design::Theme;
 use crate::ui::{display, icon_btn, keycap, node, rgba};
 
+// The flat recency sidebar below (`panel`, and the recency grouping it alone uses: `DAY`,
+// `group`, `now`) is kept compiled and tested after the agents/devices tree
+// (`agent_tree::panel`) became the default sidebar. The tree reuses `row` and `session_menu`
+// from this module; the recency panel is retained for reference and its `group` test, so these
+// items are intentionally dead until/unless the flat list is offered again.
 const DAY: f64 = 86_400.0;
 
 /// The recency group a session falls in, for `now` (unix seconds).
+#[allow(dead_code)]
 #[must_use]
 pub fn group(last_active: Option<f64>, now: f64) -> &'static str {
     match last_active.map(|t| now - t) {
@@ -22,6 +28,7 @@ pub fn group(last_active: Option<f64>, now: f64) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -33,14 +40,20 @@ pub fn rename_field(id: &str) -> String {
     format!("chat.rename.{id}")
 }
 
-fn row(
+/// A chat row: the session title with a ⋯ menu button, selected when active. Clicking opens the
+/// session (no duplicate tab); right-clicking (or the ⋯) opens the context menu, so
+/// rename/delete/pin work. Shared with the agents tree (`agent_tree`), which passes a `depth` to
+/// indent the leaf under its agent and a leading `message` icon. `depth` 0 is the flat list.
+pub(crate) fn row(
     session: &SessionSummary,
     selected: bool,
     renaming: bool,
+    depth: f32,
     width: f32,
     th: Theme,
     state: AppState,
 ) -> impl View {
+    let indent = depth * 16.0;
     let (id, title) = (session.id.clone(), session.display_title());
     if renaming {
         // Inline rename: a field pre-filled with the title; Enter commits, a click away cancels.
@@ -62,8 +75,17 @@ fn row(
     }
     let menu_id = id.clone();
     let open_id = id.clone();
+    let mut inner = HStack::new(8.0);
+    // Chat leaves in the tree carry a message icon; the flat list (depth 0) does not.
+    if depth > 0.0 {
+        inner = inner.push(icon("message", 14.0).foreground(rgba(if selected {
+            th.c.brand_ink
+        } else {
+            th.c.text_tertiary
+        })));
+    }
     node(
-        HStack::new(8.0)
+        inner
             .push(
                 text(title.clone())
                     .font_size(th.t.body - 0.5)
@@ -74,7 +96,7 @@ fn row(
                     }))
                     .max_lines(1)
                     .ellipsis()
-                    .max_size(width - 40.0, 20.0),
+                    .max_size(width - indent - 60.0, 20.0),
             )
             .push(spacer())
             // The ⋯ opens the same menu as a right-click; a plain affordance for people who do
@@ -94,9 +116,9 @@ fn row(
                     }),
             )
             .align_items(CrossAlign::Center)
-            .width(width)
+            .width(width - indent)
             .height(32.0)
-            .pad_xy(10.0, 0.0)
+            .pad_logical(indent + 10.0, 0.0, 10.0, 0.0)
             .rounded(th.r.surface)
             .background(rgba(if selected {
                 th.c.row_selected
@@ -116,8 +138,14 @@ fn row(
     )
 }
 
-/// The right-click / ⋯ menu for a chat: rename, pin, delete.
-fn session_menu(session: &SessionSummary, width: f32, th: Theme, state: AppState) -> impl View {
+/// The right-click / ⋯ menu for a chat: rename, pin, delete. Shared with the agents tree
+/// (`agent_tree`) so both sidebars drop the same menu under a chat and keep rename/pin/delete.
+pub(crate) fn session_menu(
+    session: &SessionSummary,
+    width: f32,
+    th: Theme,
+    state: AppState,
+) -> impl View {
     let id = session.id.clone();
     let title = session.display_title();
     let item = |label: &str, glyph: &str, danger: bool, on: Box<dyn Fn()>| {
@@ -183,6 +211,7 @@ fn session_menu(session: &SessionSummary, width: f32, th: Theme, state: AppState
         .a11y_label(format!("Options for {title}"))
 }
 
+#[allow(dead_code)]
 #[must_use]
 pub fn panel(state: AppState, height: f32, th: Theme) -> impl View {
     let sessions = state.sessions.get();
@@ -247,6 +276,7 @@ pub fn panel(state: AppState, height: f32, th: Theme) -> impl View {
             session,
             active.as_deref() == Some(session.id.as_str()),
             renaming_for.as_deref() == Some(session.id.as_str()),
+            0.0,
             inner,
             th,
             state,

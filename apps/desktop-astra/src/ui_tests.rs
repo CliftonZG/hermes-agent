@@ -8,7 +8,8 @@ use astra::testing::{SceneSnapshot, TestScene};
 
 use crate::api::gateway::{Ask, Command, Event, Routed};
 use crate::api::model::{
-    EngineInfo, Job, LocalModelsStatus, ModelCatalog, Provider, SessionSummary,
+    EngineInfo, GatewayConnection, GatewayConnections, Job, LocalModelsStatus, ModelCatalog,
+    Provider, SessionSummary, SidebarSessions, SidebarSlice,
 };
 use crate::api::rest::{Snapshot, Write};
 use crate::app::{connect_outbox, rail_status, root_view, AppState, Outbox};
@@ -100,6 +101,61 @@ fn session(id: &str, title: &str) -> SessionSummary {
         title: Some(title.into()),
         message_count: 2,
         ..SessionSummary::default()
+    }
+}
+
+/// A sidebar row tagged with its owning agent/profile handle.
+fn session_in(id: &str, title: &str, profile: &str) -> SessionSummary {
+    SessionSummary {
+        profile: Some(profile.into()),
+        ..session(id, title)
+    }
+}
+
+/// A gateway registry with a primary local device and any extra connections.
+fn connections(local_id: &str, extra: Vec<GatewayConnection>) -> GatewayConnections {
+    let mut all = vec![GatewayConnection {
+        id: local_id.into(),
+        label: "My Mac".into(),
+        url: "http://127.0.0.1:8873".into(),
+        kind: "local".into(),
+        ..GatewayConnection::default()
+    }];
+    all.extend(extra);
+    GatewayConnections {
+        version: Some(3),
+        primary: Some(local_id.into()),
+        connections: all,
+    }
+}
+
+/// A remote (saved) device connection for the tree.
+fn remote_device(id: &str, label: &str) -> GatewayConnection {
+    GatewayConnection {
+        id: id.into(),
+        label: label.into(),
+        url: "https://rig.example".into(),
+        kind: "remote".into(),
+        ..GatewayConnection::default()
+    }
+}
+
+/// The sidebar payload (`recents`) from a set of sessions.
+fn sidebar(sessions: Vec<SessionSummary>) -> SidebarSessions {
+    SidebarSessions {
+        recents: SidebarSlice { sessions },
+    }
+}
+
+impl Ui {
+    /// Seed both the flat session list (for tab titles/open) and the tree's sidebar + a primary
+    /// local device, so the default agents/devices tree shows these chats under "This device".
+    fn with_tree_sessions(&self, sessions: Vec<SessionSummary>) {
+        self.state.sessions.set(Rc::new(sessions.clone()));
+        self.state.sidebar.set(Rc::new(sidebar(sessions)));
+        self.state
+            .connections
+            .set(Rc::new(connections("local-1", vec![])));
     }
 }
 
@@ -555,15 +611,96 @@ fn the_rail_switches_mode() {
     assert_eq!(ui.state.mode(), Mode::Light);
 }
 
+// ── agents/devices tree ─────────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_tree_shows_a_device_its_agents_and_their_chats() {
+    crate::features::chat::agent_tree::reset_expansion();
+    let mut ui = Ui::connected(Destination::Chat);
+    ui.state.sessions.set(Rc::new(vec![
+        session("s1", "Daily standup"),
+        session("s2", "Debug the build"),
+    ]));
+    ui.state.sidebar.set(Rc::new(sidebar(vec![
+        session_in("s1", "Daily standup", "Hermes"),
+        session_in("s2", "Debug the build", "henrybot"),
+    ])));
+    ui.state.connections.set(Rc::new(connections(
+        "local-1",
+        vec![remote_device("remote-1", "RTX 5090 PC")],
+    )));
+    // The local device node, both agent nodes, and both chat titles appear (the local device and
+    // its agents are expanded by default). The remote device is a sibling node.
+    assert!(ui.shows("This device"), "the local device node shows");
+    assert!(ui.shows("RTX 5090 PC"), "the remote device is a sibling");
+    assert!(ui.shows("Hermes"), "the Hermes agent node shows");
+    assert!(ui.shows("henrybot"), "the henrybot agent node shows");
+    assert!(ui.shows("Daily standup"), "a chat under Hermes shows");
+    assert!(ui.shows("Debug the build"), "a chat under henrybot shows");
+}
+
+#[test]
+fn clicking_a_chat_leaf_in_the_tree_opens_it() {
+    crate::features::chat::agent_tree::reset_expansion();
+    let mut ui = Ui::connected(Destination::Chat);
+    ui.with_tree_sessions(vec![
+        session_in("s1", "Daily standup", "Hermes"),
+        session_in("s2", "Debug the build", "henrybot"),
+    ]);
+    ui.click("Debug the build");
+    // It opens as a tab (feature #2's open_session, no duplicate), and sends one Open command.
+    assert_eq!(
+        ui.commands.try_recv(),
+        Ok(Command::Open {
+            stored_id: "s2".into()
+        })
+    );
+    assert_eq!(ui.state.active_chat().session.as_deref(), Some("s2"));
+}
+
+#[test]
+fn collapsing_an_agent_hides_its_chats_and_expanding_shows_them() {
+    crate::features::chat::agent_tree::reset_expansion();
+    let mut ui = Ui::connected(Destination::Chat);
+    // "henrybot" (not "Hermes", which collides with the rail's brand label) as the agent handle.
+    ui.with_tree_sessions(vec![session_in("s1", "Daily standup", "henrybot")]);
+    // Expanded by default: the chat is visible under its agent.
+    assert!(ui.shows("Daily standup"));
+    // Clicking the agent disclosure collapses it: the chat is hidden.
+    ui.click("henrybot");
+    assert!(!ui.shows("Daily standup"), "the chat hides when collapsed");
+    // Clicking it again expands it: the chat is back.
+    ui.click("henrybot");
+    assert!(
+        ui.shows("Daily standup"),
+        "the chat shows when expanded again"
+    );
+}
+
+#[test]
+fn collapsing_the_device_hides_everything_under_it() {
+    crate::features::chat::agent_tree::reset_expansion();
+    let mut ui = Ui::connected(Destination::Chat);
+    // "henrybot" avoids the rail's "Hermes" brand label collision.
+    ui.with_tree_sessions(vec![session_in("s1", "Daily standup", "henrybot")]);
+    assert!(ui.shows("henrybot"));
+    assert!(ui.shows("Daily standup"));
+    // Collapsing the device hides its agents and their chats.
+    ui.click("This device");
+    assert!(
+        !ui.shows("henrybot"),
+        "the agent hides when the device collapses"
+    );
+    assert!(!ui.shows("Daily standup"), "and so do its chats");
+}
+
 // ── chat list: open, menu, rename, delete ───────────────────────────────────────────────────
 
 #[test]
 fn reopening_the_same_chat_does_not_reload_it() {
+    crate::features::chat::agent_tree::reset_expansion();
     let mut ui = Ui::connected(Destination::Chat);
-    ui.state.sessions.set(Rc::new(vec![
-        session("s1", "First"),
-        session("s2", "Second"),
-    ]));
+    ui.with_tree_sessions(vec![session("s1", "First"), session("s2", "Second")]);
     ui.click("First");
     assert_eq!(
         ui.commands.try_recv(),
@@ -591,11 +728,9 @@ fn reopening_the_same_chat_does_not_reload_it() {
 
 #[test]
 fn right_click_opens_the_chat_menu_and_delete_removes_the_row() {
+    crate::features::chat::agent_tree::reset_expansion();
     let mut ui = Ui::connected(Destination::Chat);
-    ui.state.sessions.set(Rc::new(vec![
-        session("s1", "Keeper"),
-        session("s2", "Doomed"),
-    ]));
+    ui.with_tree_sessions(vec![session("s1", "Keeper"), session("s2", "Doomed")]);
     ui.right_click("Doomed");
     assert!(ui.shows("Options for Doomed"), "the context menu opens");
     ui.click("Delete");
@@ -607,10 +742,9 @@ fn right_click_opens_the_chat_menu_and_delete_removes_the_row() {
 
 #[test]
 fn the_options_button_also_opens_the_menu() {
+    crate::features::chat::agent_tree::reset_expansion();
     let mut ui = Ui::connected(Destination::Chat);
-    ui.state
-        .sessions
-        .set(Rc::new(vec![session("s1", "Chat one")]));
+    ui.with_tree_sessions(vec![session("s1", "Chat one")]);
     ui.click("Options for Chat one");
     assert!(ui.shows("Rename"));
     assert!(ui.shows("Delete"));
@@ -620,10 +754,9 @@ fn the_options_button_also_opens_the_menu() {
 
 #[test]
 fn rename_commits_the_new_title() {
+    crate::features::chat::agent_tree::reset_expansion();
     let mut ui = Ui::connected(Destination::Chat);
-    ui.state
-        .sessions
-        .set(Rc::new(vec![session("s1", "Old title")]));
+    ui.with_tree_sessions(vec![session("s1", "Old title")]);
     ui.right_click("Old title");
     ui.click("Rename");
     ui.frame();
@@ -644,10 +777,9 @@ fn rename_commits_the_new_title() {
 
 #[test]
 fn deleting_the_open_chat_falls_back_to_a_new_chat() {
+    crate::features::chat::agent_tree::reset_expansion();
     let mut ui = Ui::connected(Destination::Chat);
-    ui.state
-        .sessions
-        .set(Rc::new(vec![session("s1", "Open one")]));
+    ui.with_tree_sessions(vec![session("s1", "Open one")]);
     ui.click("Open one");
     let _ = ui.commands.try_recv();
     ui.state.apply_event(Event::Opened {

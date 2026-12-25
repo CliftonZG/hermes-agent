@@ -51,8 +51,20 @@ every tab.
 
 - Chat with streamed replies, Markdown (headings, lists, quotes, code), tool-call cards (the
   agent's tool runs shown inline with status and result, failures in red), a working row, stop,
-  with motion: a new reply fades and slides in (~260ms), the wait indicator breathes.
-  conversations grouped by recency, approval and single-question prompts.
+  with motion: a new reply fades and slides in (~260ms), the wait indicator breathes. Approval
+  and single-question prompts.
+- An agents/devices tree sidebar (the default), replacing the earlier flat recency list. It
+  reads two endpoints: `GET /api/gateway-connections` for the devices and
+  `GET /api/profiles/sessions/sidebar` for the agents and their chats. The tree is
+  device → agent → chat: the registry's primary connection is the local **This device** node,
+  its children are the agents (one per distinct `profile` handle across `recents.sessions`, or a
+  single default agent when none is tagged), and each agent's children are its chat leaves. Every
+  other stored connection appears as a sibling device node. Devices and agents expand/collapse
+  (the local device and its agents open by default); clicking a chat leaf opens it as a tab
+  (reusing the no-duplicate guard — an already-open chat just gets focus). Each device shows a
+  status badge: the local device an online dot + "This device", a remote device a neutral
+  saved/kind badge (Cloud/Remote/Saved). The tree reuses the chat row interactions, so
+  open/rename/delete/pin still work from a right-click (or the ⋯ button) on a chat leaf.
 - Multiple chat tabs: a horizontal strip across the top of the chat stage with one chip per open
   conversation. Click a chip to switch, each chip has its own close ×, and a trailing + opens a
   new chat. Closing a tab keeps the conversation in the sidebar list (only the open view is
@@ -66,12 +78,23 @@ every tab.
 ## Not ported
 
 Attachments, inline bold/code styling, provider setup (API keys),
-sudo/secret/vault prompts, multi-question clarify, profiles, most settings, cron, skills,
+sudo/secret/vault prompts, multi-question clarify, most settings, cron, skills,
 messaging, tray, deep links, updater.
+
+### Deferred in the agents/devices tree
+
+- **Remote device chat expansion is stubbed.** Only the local device loads its agents and chats
+  (from `GET /api/profiles/sessions/sidebar`). A remote device node expands to a single
+  placeholder leaf ("Open on this device to load chats"); the app does not fetch a remote
+  device's sessions.
+- **Live per-device connection status is not shown.** The public `GET /api/gateway-connections`
+  read carries no online/connected flag (the Electron "CONNECTED" badge is runtime socket state,
+  not part of this read). So a remote device shows a neutral saved/kind badge (Cloud/Remote/Saved)
+  rather than a live-connected state; only the local/primary device shows an online dot.
 
 ## Tests
 
-`cargo test` is headless (84 tests). Ignored tests need the network or a backend:
+`cargo test` is headless (99 tests). Ignored tests need the network or a backend:
 
 ```sh
 cargo test first_launch -- --ignored --nocapture        # installs Hermes into the checkout
