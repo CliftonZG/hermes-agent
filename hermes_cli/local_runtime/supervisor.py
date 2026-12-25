@@ -10,7 +10,6 @@ token, generous budget, reasoning_content scanned); always dial 127.0.0.1 — re
 from __future__ import annotations
 
 from contextlib import suppress
-from functools import lru_cache
 import json
 import logging
 import os
@@ -26,6 +25,8 @@ from pathlib import Path
 
 from hermes_cli.local_runtime.binaries import runtimes_root
 from hermes_cli.local_runtime.endpoint import child_query
+from hermes_cli.local_runtime.engines.base import EngineStrategy, LaunchContext
+from hermes_cli.local_runtime.engines.registry import get_engine_strategy
 from hermes_cli.local_runtime.processes import server_child_env, spawn_server
 from hermes_cli.process_identity import release_process_group_once_empty, stop_owned_group_survivors
 
@@ -107,34 +108,6 @@ def _stable_api_key() -> str:
     return key
 
 
-@lru_cache(maxsize=16)
-def _engine_help(executable: Path) -> str:
-    result = subprocess.run([str(executable), "--help"], capture_output=True,
-                            text=True, encoding="utf-8", errors="replace", check=True,
-                            timeout=15, cwd=str(executable.parent))
-    return result.stdout + result.stderr
-
-
-@lru_cache(maxsize=16)
-def _direct_io_args(executable: Path) -> tuple[str, ...]:
-    """Select the loading option supported by this engine, including older pinned builds."""
-    help_text = _engine_help(executable)
-    if "--load-mode" in help_text:
-        return ("--load-mode", "dio")
-    return ("-dio",) if "--direct-io" in help_text else ()
-
-
-def _api_key_file_supported(executable: Path) -> bool:
-    """Older pinned builds predate --api-key-file; a failed probe falls back to argv.
-
-    Deliberately uncached: ``_engine_help`` caches only a successful probe, so a transient
-    ``--help`` failure is retried on the next spawn instead of pinning the key in argv."""
-    try:
-        return "--api-key-file" in _engine_help(executable)
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 def _mask_argv_secrets(cmd: list[str]) -> list[str]:
     """Mask the --api-key value (separate or `=`-joined) for the spawn log; it must never reach disk."""
     masked = list(cmd)
@@ -159,12 +132,21 @@ class LlamaServerSupervisor:
                  models_max: int = 4, port: int | None = None,
                  extra_args: list[str] | None = None,
                  log_path: Path | None = None,
-                 preset_path: Path | None = None):
+                 preset_path: Path | None = None,
+                 engine: EngineStrategy | None = None,
+                 model: str | None = None):
         # The exact engine binary (PM store path, backend-selected), handed
         # in by boot — the supervisor never discovers binaries itself: a
         # legacy-directory scan could resurrect bytes pm did not pin.
         self.binary = Path(binary)
+        # Which inference engine owns argv/identity. Defaulting to the registered default (llama.cpp)
+        # keeps every existing caller and the whole HTTP surface unchanged; boot passes the engine
+        # selected from config so a different engine (mirai/uzu, …) takes over without this class
+        # changing. The strategy is a pure argv builder — the supervisor keeps port/key/model policy.
+        self.engine: EngineStrategy = engine or get_engine_strategy()
         self.models_dir = Path(models_dir)
+        # A single-model engine's one model (``EngineSpec.router`` False); None for a router.
+        self.model = model
         self.models_max = models_max
         self.port = port or _stable_port()
         self.api_key = _stable_api_key()
@@ -215,39 +197,28 @@ class LlamaServerSupervisor:
         exe = self.binary
         key_path = api_key_path()
         try:
-            # llama-server reads each line of the file verbatim (no BOM/whitespace strip), so the
-            # file is used only when its bytes ARE the key; a hand-edited copy (CRLF, BOM, spaces)
-            # falls back to argv rather than locking every client out with 401.
+            # The engine reads each line of the file verbatim (no BOM/whitespace strip), so the
+            # file is handed over only when its bytes ARE the key; a hand-edited copy (CRLF, BOM,
+            # spaces) falls back to argv rather than locking every client out with 401.
             key_on_disk = key_path.read_bytes() in {self.api_key.encode(), self.api_key.encode() + b"\n"}
         except OSError:
             key_on_disk = False  # persistence failed earlier: nothing on disk to point at
-        # The file keeps the key out of argv (visible to `ps`) and out of the spawn line below.
-        if key_on_disk and _api_key_file_supported(exe):
-            key_args = ("--api-key-file", str(key_path))
-        else:
-            key_args = ("--api-key", self.api_key)
-        cmd = [
-            str(exe),
-            "--host", "127.0.0.1",
-            "--port", str(self.port),
-            *key_args,
-            "--models-max", str(self.models_max),
-            # Residency contract: a chat request to a staged-but-unloaded model loads it (slow
-            # first token) instead of a bare 400/404 after an eject.
-            "--models-autoload",
-            "--metrics",          # opt-in flag; supervisor telemetry needs it
-            "--slots",            # /slots endpoint is also opt-in; is_idle reads it
-            "--no-ui",
-            "--jinja",
-            # Direct I/O on model load bypasses the page cache so a multi-GB load doesn't evict
-            # half the OS cache — measured faster on NVMe, and our router bounces reload often.
-            *_direct_io_args(exe),
-        ]
-        if self.preset_path and self.preset_path.exists():
-            cmd += ["--models-preset", str(self.preset_path)]
-        else:
-            cmd += ["--models-dir", str(self.models_dir)]
-        cmd += self.extra_args
+        # The engine owns argv: which key flag, which load mode, which preset/models flags. The
+        # supervisor owns policy (host/port/key/model-dir) and hands it over via LaunchContext.
+        ctx = LaunchContext(
+            binary=exe,
+            models_dir=self.models_dir,
+            host="127.0.0.1",
+            port=self.port,
+            api_key=self.api_key,
+            api_key_file=key_path if key_on_disk else None,
+            models_max=self.models_max,
+            preset_path=self.preset_path,
+            extra_args=tuple(self.extra_args),
+            model=self.model,
+        )
+        plan = self.engine.build_launch_plan(ctx)
+        cmd = list(plan.argv)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         if self._log_handle is not None:
             # The crash-restart loop calls _spawn repeatedly; each restart would leak one fd.
@@ -265,7 +236,12 @@ class LlamaServerSupervisor:
         # readiness probe racing the boot doesn't throw the app back to onboarding.
         self._write_state()
 
-    def start(self, timeout_s: int = 120) -> None:
+    @property
+    def startup_timeout_s(self) -> int:
+        return int(getattr(self.engine.spec, "startup_timeout_s", 120))
+
+    def start(self, timeout_s: int | None = None) -> None:
+        timeout_s = self.startup_timeout_s if timeout_s is None else timeout_s
         with self._lifecycle_lock:
             self._stopping = False
             self._stop_event.clear()
@@ -287,7 +263,10 @@ class LlamaServerSupervisor:
                        "start_time": get_process_start_time(proc.pid),
                        "executable": proc.exe(), "owner_pid": os.getpid(),
                        "owner_create_time": psutil.Process().create_time(),
-                       "owner_start_time": get_process_start_time(os.getpid())}
+                       "owner_start_time": get_process_start_time(os.getpid()),
+                       # Which engine and model this server runs, so another process (or a later
+                       # boot) can tell a llama.cpp router from a uzu server it must not adopt.
+                       "engine": self.engine.spec.name, "model": self.model}
         path = state_path()
         from hermes_constants import mkdir_under_hermes_home
         mkdir_under_hermes_home(path.parent)
@@ -302,7 +281,7 @@ class LlamaServerSupervisor:
                 raise RuntimeError(f"llama-server exited rc={self.proc.returncode} during startup "
                                    f"(log: {self.log_path})")
             with suppress(urllib.error.URLError, OSError, TimeoutError):
-                with urllib.request.urlopen(self._url("/health"), timeout=3) as r:
+                with urllib.request.urlopen(self._url(self.engine.spec.health_route), timeout=3) as r:
                     if r.status == 200:
                         return
             time.sleep(1)
@@ -337,7 +316,7 @@ class LlamaServerSupervisor:
                     stop_owned_group_survivors(proc.pid, proc=proc)
                     self._reap_orphaned_children()
                     self._spawn()
-                self._wait_health(120)
+                self._wait_health(self.startup_timeout_s)
                 if self.primary_model:
                     self.ensure_model_ready(self.primary_model)
             except Exception as exc:
@@ -430,7 +409,11 @@ class LlamaServerSupervisor:
     # ── model management (router endpoints) ──────────────────
 
     def models(self, timeout_s: int = 30) -> dict:
-        """{model_id: status_value} from GET /models."""
+        """{model_id: status_value} from GET /models. A single-model engine lists only the model
+        it loaded at startup (GET /v1/models), which is resident by definition."""
+        if not getattr(self.engine.spec, "router", True):
+            return {m["id"]: "loaded"
+                    for m in self._request("/v1/models", timeout_s=timeout_s).get("data", [])}
         return {m["id"]: m.get("status", {}).get("value", "unknown")
                 for m in self._request("/models", timeout_s=timeout_s).get("data", [])}
 
@@ -509,7 +492,12 @@ class LlamaServerSupervisor:
 
     def ensure_model_ready(self, model_id: str, timeout_s: int = 600) -> bool:
         """Load if needed, then prove readiness with a touch generation."""
-        status = self.models().get(model_id)
+        models = self.models()
+        if not getattr(self.engine.spec, "router", True) and model_id not in models and len(models) == 1:
+            # The server names its model by its resolved identifier, which may differ from the
+            # configured repo id or directory; it serves exactly one model either way.
+            model_id = next(iter(models))
+        status = models.get(model_id)
         if status is None:
             raise KeyError(f"model {model_id} not present in models dir")
         if status not in _RESIDENT:

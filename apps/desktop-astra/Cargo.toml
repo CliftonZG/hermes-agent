@@ -1,0 +1,31 @@
+[package]
+name = "hermes-desktop-astra"
+version = "0.0.0"
+edition = "2021"
+description = "Hermes desktop — native Rust UI on the Astra framework (port of apps/desktop)"
+publish = false
+
+[[bin]]
+name = "hermes-desktop-astra"
+path = "src/main.rs"
+
+[dependencies]
+# Astra UI, consumed by path from the sibling checkout. Pinned by path, not version, during the
+# port; swap to a git/crates dependency once astra-ui publishes the APIs this app relies on.
+astra = { path = "../../../astra-ui/crates/astra" }
+astra-app = { path = "../../../astra-ui/crates/astra-app" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Blocking WebSocket client for the gateway prompt stream. Only the `handshake` feature (http/
+# httparse/sha1/data-encoding) — plain ws:// for the localhost gateway, no TLS, no tokio.
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+# Tests drive the real layout/paint/input pipeline headlessly via astra::testing::TestScene.
+# The screenshot test rasterizes those frames on the CPU, with system fonts, to PNG files.
+astra-render-software = { path = "../../../astra-ui/crates/astra-render-software", features = ["text", "png"] }
+astra-text = { path = "../../../astra-ui/core/astra-text" }
+
+[lints.rust]
+unsafe_code = "forbid"

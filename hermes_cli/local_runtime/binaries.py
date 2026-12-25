@@ -1,4 +1,8 @@
-"""Hardware selection for PM-owned llama.cpp binaries; mutable runtime state stays separate."""
+"""Hardware selection for PM-owned engine binaries; mutable runtime state stays separate.
+
+The backend -> PM-package table is sourced from the selected engine's strategy (``engines/``), so
+this module has no hardcoded engine. ``BACKEND_PACKAGES`` is the default engine's (llama.cpp) table,
+kept as a module-level name for readers that reference it directly."""
 
 from __future__ import annotations
 
@@ -17,13 +21,21 @@ from pm.downloader import ProgressFn
 
 logger = logging.getLogger(__name__)
 
-BACKEND_PACKAGES = {
-    "cuda": "llamacpp-cuda",
-    "vulkan": "llamacpp-vulkan",
-    "metal": "llamacpp-metal",
-    "hip": "llamacpp-hip",
-    "cpu": "llamacpp-cpu",
-}
+
+def backend_packages(engine: str | None = None) -> dict[str, str]:
+    """The backend -> PM-package table of ``engine`` (its name/alias), or the default engine.
+
+    Sourced from the engine strategy so a different engine ships its own packages without this
+    module changing. ``BACKEND_PACKAGES`` below is the default engine's table, kept as a
+    module-level name for the readers that reference it directly."""
+    from hermes_cli.local_runtime.engines.registry import get_engine_strategy
+
+    return dict(get_engine_strategy(engine).spec.backend_packages)
+
+
+# The default engine's table (llama.cpp). A module-level alias so existing readers keep working;
+# multi-engine callers pass an engine to backend_packages() / resolve_backend() instead.
+BACKEND_PACKAGES = backend_packages()
 
 
 class BinaryResolutionError(RuntimeError):
@@ -144,9 +156,40 @@ def _installed(candidates: tuple[str, ...], allow_outdated: bool) -> Engine | No
     return None
 
 
+def engine_installed(section: dict | None) -> bool:
+    """Whether the engine ``local_runtime.engine`` selects can be launched: a PM build for a
+    router engine (llama.cpp), the user-installed binary for one Hermes doesn't install (uzu)."""
+    from hermes_cli.local_runtime.engines.base import locate_binary
+    from hermes_cli.local_runtime.engines.registry import get_engine_strategy
+
+    section = section or {}
+    try:
+        strategy = get_engine_strategy(section.get("engine") or "auto")
+    except KeyError:
+        return False
+    if strategy.spec.backend_packages:
+        return installed_engine(section.get("backend") or "auto") is not None
+    return locate_binary(strategy) is not None
+
+
 def missing_engine_hint(config: dict) -> str | None:
     """Only diagnose a missing engine after the caller has ruled out a serving endpoint."""
+    from hermes_cli.local_runtime.engines.base import install_hint, served_models
+    from hermes_cli.local_runtime.engines.registry import get_engine_strategy
+
     section = config.get("local_runtime") or {}
+    try:
+        strategy = get_engine_strategy(section.get("engine") or "auto")
+    except KeyError:
+        return (f"The local inference engine {section.get('engine')!r} is not available. "
+                "Choose another engine under Local models.")
+    if not strategy.spec.backend_packages:
+        if not engine_installed(section):
+            return install_hint(strategy) or f"The {strategy.spec.name} engine isn't installed."
+        if not served_models(strategy, section):
+            return (f"The {strategy.spec.label or strategy.spec.name} engine has no model chosen. "
+                    "Pick one under Local models.")
+        return None
     if installed_engine(section.get("backend") or "auto") is not None:
         return None
     return ("The local model server isn't running because the llama.cpp runtime is missing. "
