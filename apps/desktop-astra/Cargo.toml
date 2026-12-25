@@ -1,0 +1,25 @@
+[package]
+name = "hermes-desktop-astra"
+version = "0.0.0"
+edition = "2021"
+description = "Hermes desktop — native Rust UI on the Astra framework (port of apps/desktop)"
+publish = false
+
+[[bin]]
+name = "hermes-desktop-astra"
+path = "src/main.rs"
+
+[dependencies]
+# Astra UI, consumed by path from the sibling checkout. Pinned by path, not version, during the
+# port; swap to a git/crates dependency once astra-ui publishes the APIs this app relies on.
+astra = { path = "../../../astra-ui/crates/astra" }
+astra-app = { path = "../../../astra-ui/crates/astra-app" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# Tests drive the real layout/paint/input pipeline headlessly via astra::testing::TestScene.
+
+[lints.rust]
+unsafe_code = "forbid"
