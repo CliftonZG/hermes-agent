@@ -71,6 +71,25 @@ pub struct StagedModel {
 pub struct EngineInfo {
     pub name: String,
     pub label: String,
+    /// Whether its binary can launch on this machine.
+    pub installed: bool,
+    /// How to install it when it can't.
+    pub install_hint: Option<String>,
+    /// Loads one configured model at startup (uzu) instead of serving downloaded GGUFs.
+    pub single_model: bool,
+    /// The configured model of a single-model engine.
+    pub model: Option<String>,
+}
+
+impl EngineInfo {
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        if self.label.is_empty() {
+            &self.name
+        } else {
+            &self.label
+        }
+    }
 }
 
 /// `GET /api/local-models/status`.
@@ -88,13 +107,23 @@ pub struct LocalModelsStatus {
     pub models: Vec<StagedModel>,
     pub engine: Option<String>,
     pub available_engines: Vec<EngineInfo>,
+    /// The engine the running server actually is; differs from `engine` until a restart.
+    pub serving_engine: Option<String>,
+    pub serving_model: Option<String>,
 }
 
 impl LocalModelsStatus {
     #[must_use]
     pub fn readiness_label(&self) -> &'static str {
+        let single_model = self.selected_engine().is_some_and(|e| e.single_model);
         if self.server_running {
             "Running"
+        } else if single_model {
+            if self.selected_engine().is_some_and(|e| e.installed) {
+                "Stopped"
+            } else {
+                "Engine not installed"
+            }
         } else if !self.runtime_installed {
             "Runtime not installed"
         } else if !self.enabled {
@@ -105,11 +134,44 @@ impl LocalModelsStatus {
     }
 }
 
+impl LocalModelsStatus {
+    /// The engine the config selects.
+    #[must_use]
+    pub fn selected_engine(&self) -> Option<&EngineInfo> {
+        let name = self.engine.as_deref()?;
+        self.available_engines.iter().find(|e| e.name == name)
+    }
+
+    /// The engine the running server is, by its display name.
+    #[must_use]
+    pub fn serving_engine_label(&self) -> Option<&str> {
+        let name = self.serving_engine.as_deref()?;
+        Some(
+            self.available_engines
+                .iter()
+                .find(|e| e.name == name)
+                .map_or(name, EngineInfo::display_name),
+        )
+    }
+
+    /// True while the server runs a different engine than the config selects.
+    #[must_use]
+    pub fn restart_pending(&self) -> bool {
+        self.server_running
+            && matches!((&self.serving_engine, &self.engine), (Some(s), Some(e)) if s != e)
+    }
+}
+
 /// A background install or download.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Job {
+    pub job_id: String,
     pub kind: String,
+    #[serde(deserialize_with = "nullable")]
+    pub target: String,
+    #[serde(deserialize_with = "nullable")]
+    pub detail: String,
     pub status: String,
     #[serde(deserialize_with = "nullable")]
     pub phase: String,
@@ -121,6 +183,31 @@ pub struct Job {
 #[serde(default)]
 pub struct JobsResponse {
     pub jobs: Vec<Job>,
+}
+
+impl Job {
+    /// A sentence for the jobs list: what it is and what it is doing.
+    #[must_use]
+    pub fn headline(&self) -> String {
+        let what = match self.kind.as_str() {
+            "engine-switch" => "Switching engine",
+            "quickstart" => "Setting up",
+            "runtime-install" => "Installing the runtime",
+            "model-activate" => "Activating",
+            "download" | "browsed-download" => "Downloading",
+            _ => "Working",
+        };
+        if self.target.is_empty() {
+            what.to_owned()
+        } else {
+            format!("{what}: {}", self.target)
+        }
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.status == "running" || self.status == "paused"
+    }
 }
 
 #[cfg(test)]
@@ -157,5 +244,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status.readiness_label(), "Runtime not installed");
+    }
+
+    // From `hermes serve` with mirai uzu selected and running (fake mirai in the sandbox).
+    #[test]
+    fn decodes_engine_rows_and_the_serving_engine() {
+        let status: LocalModelsStatus = serde_json::from_str(
+            r#"{"enabled":true,"server_running":true,"engine":"uzu","serving_engine":"llamacpp",
+            "serving_model":null,"available_engines":[
+            {"name":"llamacpp","label":"llama.cpp","installed":false,
+             "install_hint":"Install the runtime from this pane.","single_model":false,"model":null},
+            {"name":"uzu","label":"mirai uzu","installed":true,"install_hint":null,
+             "single_model":true,"model":"trymirai/Qwen3.5-0.8B-M"}]}"#,
+        )
+        .unwrap();
+        let uzu = status.selected_engine().unwrap();
+        assert_eq!(uzu.model.as_deref(), Some("trymirai/Qwen3.5-0.8B-M"));
+        assert_eq!(status.serving_engine_label(), Some("llama.cpp"));
+        assert!(status.restart_pending());
+        assert_eq!(status.readiness_label(), "Running");
+    }
+
+    #[test]
+    fn a_job_reads_as_a_sentence() {
+        let job: Job = serde_json::from_str(
+            r#"{"job_id":"a1","kind":"engine-switch","target":"mirai uzu","status":"running",
+            "phase":"starting-server","detail":"Starting mirai uzu","total_bytes":null}"#,
+        )
+        .unwrap();
+        assert_eq!(job.headline(), "Switching engine: mirai uzu");
+        assert!(job.is_active());
     }
 }

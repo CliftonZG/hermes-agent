@@ -8,9 +8,12 @@ mod features;
 mod native;
 mod shell;
 mod theme;
+mod ui;
 
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod screenshots;
 #[cfg(test)]
 mod ui_tests;
 

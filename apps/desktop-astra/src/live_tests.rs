@@ -128,3 +128,60 @@ fn chats_with_a_real_backend_and_reopens_the_conversation() {
     });
     process.stop();
 }
+
+/// Switch the managed runtime to mirai uzu from the Local Models pane, then chat through it.
+/// Needs `HERMES_MIRAI_BIN` pointing at a `mirai` (the real one on Apple Silicon, or
+/// `tests/hermes_cli/fake_mirai.py` behind a Python shebang elsewhere).
+#[test]
+#[ignore = "needs a real backend and a mirai binary"]
+fn switches_to_uzu_from_the_pane_and_chats_through_it() {
+    use crate::features::local_models::ENGINE_MODEL_FIELD;
+    use crate::shell::nav::Destination;
+
+    let model = std::env::var("UZU_MODEL").unwrap_or_else(|_| "trymirai/Qwen3.5-0.8B-M".into());
+    let (mut live, process) = launch();
+    live.until("the connection", |s| {
+        s.chat.get().connection == Connection::Up
+    });
+    live.until("uzu installed", |s| {
+        s.local.get().is_some_and(|l| {
+            l.available_engines
+                .iter()
+                .any(|e| e.name == "uzu" && e.installed)
+        })
+    });
+
+    live.state.destination.set(Destination::LocalModels);
+    live.frame();
+    assert!(live.scene.click_label_action("mirai uzu"));
+    live.until("uzu selected", |s| {
+        s.local
+            .get()
+            .is_some_and(|l| l.engine.as_deref() == Some("uzu"))
+    });
+    live.frame();
+    live.scene
+        .set_field_value(ENGINE_MODEL_FIELD, model.clone());
+    assert!(live.scene.click_label_action("Start mirai uzu"));
+    live.until("uzu serving", |s| {
+        s.local
+            .get()
+            .is_some_and(|l| l.server_running && l.serving_engine.as_deref() == Some("uzu"))
+    });
+    live.until("the uzu model as default", |s| {
+        s.catalog.get().model == model
+    });
+    println!("status: {:?}", live.state.local.get());
+
+    live.state.destination.set(Destination::Chat);
+    live.state.new_chat();
+    live.type_and_enter("Hello uzu");
+    live.until("a reply", |s| {
+        let chat = s.chat.get();
+        !chat.busy && chat.messages.len() >= 2
+    });
+    let reply = live.state.chat.get().messages[1].text.clone();
+    println!("reply: {reply}");
+    assert!(!reply.is_empty());
+    process.stop();
+}

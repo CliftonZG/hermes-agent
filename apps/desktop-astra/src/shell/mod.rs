@@ -10,7 +10,7 @@ pub mod sidebar;
 use astra::prelude::*;
 
 use crate::shell::nav::Destination;
-use crate::shell::sidebar::sidebar;
+use crate::shell::sidebar::{sidebar, Status};
 use crate::theme::Palette;
 
 /// Map a sidebar action id back to its [`Destination`], or `None` if it is not a nav action.
@@ -33,11 +33,12 @@ pub fn destination_for_action(action: &str) -> Option<Destination> {
 pub fn shell(
     current: Destination,
     palette: Palette,
+    status: &Status,
     on_select: impl Fn(Destination) + 'static,
     content: impl View,
 ) -> impl View {
     HStack::new(0.0)
-        .push(sidebar(current, palette, on_select))
+        .push(sidebar(current, palette, status, on_select))
         .push(
             container(content)
                 .fill_max_size()
@@ -75,6 +76,7 @@ mod tests {
         let frame = scene.render(shell(
             Destination::Chat,
             Palette::dark(),
+            &Status::default(),
             move |d| *sink.borrow_mut() = Some(d),
             text("CONTENT-MARKER"),
         ));

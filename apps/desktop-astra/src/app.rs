@@ -15,10 +15,12 @@ use crate::api::gateway::{Command, Event};
 use crate::api::model::{Job, LocalModelsStatus, ModelCatalog, SessionSummary};
 use crate::api::rest::{Snapshot, Write};
 use crate::features;
-use crate::features::chat::{ChatState, Message};
+use crate::features::chat::{ChatState, Connection, Message};
 use crate::shell::nav::Destination;
 use crate::shell::shell;
+use crate::shell::sidebar::Status;
 use crate::theme::Mode;
+use crate::ui::Tone;
 
 /// Channels to the background threads.
 #[derive(Clone)]
@@ -178,6 +180,60 @@ impl AppState {
     }
 }
 
+/// The sidebar's status block: backend first, then what the local runtime is doing.
+#[must_use]
+pub fn sidebar_status(state: AppState) -> Status {
+    let chat = state.chat.get();
+    let model = state.catalog.get().model.clone();
+    match &chat.connection {
+        Connection::Starting => {
+            return Status {
+                tone: Tone::Busy,
+                headline: "Starting backend…".into(),
+                detail: String::new(),
+            }
+        }
+        Connection::Down(why) => {
+            return Status {
+                tone: Tone::Bad,
+                headline: "Backend offline".into(),
+                detail: why.chars().take(80).collect(),
+            }
+        }
+        Connection::Up => {}
+    }
+    if let Some(job) = state.jobs.get().iter().find(|j| j.is_active()) {
+        return Status {
+            tone: Tone::Busy,
+            headline: job.headline(),
+            detail: job.detail.clone(),
+        };
+    }
+    let local = state.local.get();
+    if let Some(local) = local.as_deref().filter(|l| l.server_running) {
+        let engine = local.serving_engine_label().unwrap_or("Local server");
+        let served = local
+            .serving_model
+            .clone()
+            .or_else(|| local.active_model_id.clone())
+            .unwrap_or_default();
+        return Status {
+            tone: Tone::Good,
+            headline: format!("{engine} running"),
+            detail: served,
+        };
+    }
+    Status {
+        tone: Tone::Good,
+        headline: "Connected".into(),
+        detail: if model.is_empty() {
+            "No model chosen".into()
+        } else {
+            model
+        },
+    }
+}
+
 /// The whole window, laid out for a `size` of logical pixels.
 #[must_use]
 pub fn root_view(state: AppState, size: (f32, f32)) -> impl View {
@@ -208,6 +264,7 @@ pub fn root_view(state: AppState, size: (f32, f32)) -> impl View {
     shell(
         destination,
         palette,
+        &sidebar_status(state),
         move |picked| selected.set(picked),
         content,
     )

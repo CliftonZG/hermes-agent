@@ -1,8 +1,9 @@
 //! The left navigation rail.
 //!
-//! Renders one row per [`Destination`], highlighting the active one. Selection is reported through
-//! an `on_select` callback the shell supplies (which updates its reactive nav signal). The sidebar
-//! is otherwise a pure function of (current selection, palette).
+//! The brand, one row per [`Destination`] with its icon and shortcut, and a status block at the
+//! bottom showing whether the backend is up and what the local runtime is doing. Selection is
+//! reported through an `on_select` callback the shell supplies; the sidebar is otherwise a pure
+//! function of its inputs.
 
 use std::rc::Rc;
 
@@ -10,28 +11,53 @@ use astra::prelude::*;
 
 use crate::shell::nav::Destination;
 use crate::theme::Palette;
+use crate::ui::{status_dot, Tone};
 
 /// Fixed width of the navigation rail, in logical pixels.
 pub const SIDEBAR_WIDTH: f32 = 220.0;
 
+/// What the status block at the bottom of the rail says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Status {
+    pub tone: Tone,
+    pub headline: String,
+    pub detail: String,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            tone: Tone::Busy,
+            headline: "Starting…".into(),
+            detail: String::new(),
+        }
+    }
+}
+
 /// Build the sidebar for `current` selection under `palette`. `on_select` fires with the clicked
 /// destination. The active row gets the selected background and accent text and is marked
-/// `selected(true)` (surfaced as aria-selected after the astra-ui semantics fix).
+/// `selected(true)` (surfaced as aria-selected).
 #[must_use]
 pub fn sidebar(
     current: Destination,
     palette: Palette,
+    status: &Status,
     on_select: impl Fn(Destination) + 'static,
 ) -> impl View {
     let on_select: Rc<dyn Fn(Destination)> = Rc::new(on_select);
     let mut rail = VStack::new(4.0);
 
     rail = rail.push(
-        text("Hermes")
-            .font_size(18.0)
-            .bold()
-            .foreground(palette.text)
-            .pad_xy(14.0, 16.0),
+        HStack::new(10.0)
+            .push(icon("sparkles", 18.0).foreground(palette.accent))
+            .push(
+                text("Hermes")
+                    .font_size(18.0)
+                    .bold()
+                    .foreground(palette.text),
+            )
+            .align_items(CrossAlign::Center)
+            .pad_xy(12.0, 16.0),
     );
 
     for dest in Destination::ALL {
@@ -43,13 +69,44 @@ pub fn sidebar(
         ));
     }
 
-    rail.fill_height()
+    rail.push(spacer())
+        .push(status_block(status, palette))
+        .fill_height()
         .width(SIDEBAR_WIDTH)
         .background(palette.sidebar_bg)
         .pad(8.0)
 }
 
-/// One sidebar row: glyph + label, selectable and clickable.
+fn status_block(status: &Status, palette: Palette) -> impl View {
+    let mut column = VStack::new(4.0).push(
+        HStack::new(8.0)
+            .push(status_dot(status.tone, palette))
+            .push(
+                text(status.headline.clone())
+                    .font_size(12.0)
+                    .semibold()
+                    .foreground(palette.text),
+            )
+            .align_items(CrossAlign::Center),
+    );
+    if !status.detail.is_empty() {
+        column = column.push(
+            text(status.detail.clone())
+                .font_size(11.0)
+                .foreground(palette.text_muted)
+                .wrap(true)
+                .max_size(SIDEBAR_WIDTH - 40.0, 60.0),
+        );
+    }
+    column
+        .width(SIDEBAR_WIDTH - 16.0)
+        .pad(12.0)
+        .rounded(10.0)
+        .background(palette.surface_bg)
+        .a11y_label(format!("{} {}", status.headline, status.detail))
+}
+
+/// One sidebar row: icon, label and shortcut; selectable and clickable.
 fn nav_row(
     dest: Destination,
     active: bool,
@@ -64,14 +121,14 @@ fn nav_row(
     };
 
     HStack::new(10.0)
-        .push(
-            text(dest.glyph())
-                .font_size(14.0)
-                .semibold()
-                .foreground(fg)
-                .width(18.0),
-        )
+        .push(icon(dest.icon(), 16.0).foreground(fg))
         .push(text(dest.label()).font_size(14.0).foreground(fg))
+        .push(spacer())
+        .push(
+            text(dest.shortcut())
+                .font_size(11.0)
+                .foreground(palette.text_muted),
+        )
         .align_items(CrossAlign::Center)
         .fill_width()
         .pad_xy(12.0, 10.0)
@@ -99,7 +156,12 @@ mod tests {
     #[test]
     fn renders_a_hit_target_for_every_destination() {
         let mut s = scene();
-        let frame = s.render(sidebar(Destination::Chat, Palette::dark(), |_| {}));
+        let frame = s.render(sidebar(
+            Destination::Chat,
+            Palette::dark(),
+            &Status::default(),
+            |_| {},
+        ));
         assert!(
             frame.hit_targets.len() >= Destination::ALL.len(),
             "expected at least {} nav hit targets, got {}",
@@ -113,9 +175,12 @@ mod tests {
         let picked: Rc<RefCell<Option<Destination>>> = Rc::new(RefCell::new(None));
         let sink = Rc::clone(&picked);
         let mut s = scene();
-        s.render(sidebar(Destination::Chat, Palette::dark(), move |d| {
-            *sink.borrow_mut() = Some(d)
-        }));
+        s.render(sidebar(
+            Destination::Chat,
+            Palette::dark(),
+            &Status::default(),
+            move |d| *sink.borrow_mut() = Some(d),
+        ));
         assert!(
             s.click_label_action(Destination::Models.label()),
             "the Models row's on_click handler should run"
@@ -126,7 +191,12 @@ mod tests {
     #[test]
     fn the_active_row_is_marked_selected_for_accessibility() {
         let mut s = scene();
-        let frame = s.render(sidebar(Destination::Settings, Palette::dark(), |_| {}));
+        let frame = s.render(sidebar(
+            Destination::Settings,
+            Palette::dark(),
+            &Status::default(),
+            |_| {},
+        ));
         let node = frame
             .get_by_label(Destination::Settings.label())
             .expect("the active destination should expose a semantic node by label");
@@ -135,5 +205,19 @@ mod tests {
             Some(true),
             "the active nav row should report aria-selected=true"
         );
+    }
+
+    #[test]
+    fn the_status_block_reads_out_the_runtime_state() {
+        let mut s = scene();
+        let status = Status {
+            tone: Tone::Good,
+            headline: "Local server running".into(),
+            detail: "mirai uzu".into(),
+        };
+        let frame = s.render(sidebar(Destination::Chat, Palette::dark(), &status, |_| {}));
+        assert!(frame
+            .get_by_label("Local server running mirai uzu")
+            .is_some());
     }
 }

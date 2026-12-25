@@ -1,0 +1,186 @@
+//! Renders the main screens to PNG on the CPU, for reviewing the UI without a display.
+//!
+//! `cargo test screenshots -- --ignored` writes `screenshots/*.png` (2x scale). Text uses the
+//! system fonts astra-text finds; icons are GPU-only and do not appear in these images.
+
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use astra::prelude::Constraints;
+use astra::testing::TestScene;
+use astra_render_software::RgbaCanvas;
+use astra_text::{FontStyle, TextEngine};
+
+use crate::api::gateway::{Ask, Event};
+use crate::api::model::{
+    EngineInfo, Job, LocalModelsStatus, ModelCatalog, Provider, SessionSummary, StagedModel,
+};
+use crate::app::{root_view, AppState};
+use crate::shell::nav::Destination;
+use crate::theme::Mode;
+
+const SIZE: (f32, f32) = (1180.0, 760.0);
+const SCALE: f32 = 2.0;
+
+fn shoot(name: &str, state: AppState) {
+    let mut scene = TestScene::new(Constraints {
+        max_width: SIZE.0,
+        max_height: SIZE.1,
+    });
+    let palette = state.mode.get().palette();
+    scene.host.set_theme(palette.to_tokens());
+    let build = move || root_view(state, SIZE);
+    scene.render_with(build);
+    // A second frame applies scroll requests against measured content.
+    let frame = scene.render_with(build);
+    let bg = palette.window_bg.map(|c| (c * 255.0).round() as u8);
+    let mut canvas = RgbaCanvas::new((SIZE.0 * SCALE) as u32, (SIZE.1 * SCALE) as u32, bg);
+    let mut engine = TextEngine::new();
+    canvas.render_with_text(&frame.display_list, SCALE, &mut engine, FontStyle::Sans);
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("screenshots");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.png")), canvas.to_png().unwrap()).unwrap();
+}
+
+fn engines() -> Vec<EngineInfo> {
+    vec![
+        EngineInfo {
+            name: "llamacpp".into(),
+            label: "llama.cpp".into(),
+            installed: true,
+            ..EngineInfo::default()
+        },
+        EngineInfo {
+            name: "uzu".into(),
+            label: "mirai uzu".into(),
+            installed: true,
+            single_model: true,
+            model: Some("trymirai/Qwen3.5-0.8B-M".into()),
+            ..EngineInfo::default()
+        },
+    ]
+}
+
+fn connected(mode: Mode) -> AppState {
+    let state = AppState::new();
+    state.mode.set(mode);
+    state.apply_event(Event::Connected);
+    state.sessions.set(Rc::new(vec![
+        SessionSummary {
+            id: "s1".into(),
+            title: Some("Plan the release notes".into()),
+            message_count: 6,
+            ..SessionSummary::default()
+        },
+        SessionSummary {
+            id: "s2".into(),
+            title: Some("Why is the build slow?".into()),
+            message_count: 2,
+            ..SessionSummary::default()
+        },
+    ]));
+    state.catalog.set(Rc::new(ModelCatalog {
+        providers: vec![
+            Provider {
+                slug: "llamacpp".into(),
+                name: "Local".into(),
+                models: vec!["trymirai/Qwen3.5-0.8B-M".into()],
+            },
+            Provider {
+                slug: "custom".into(),
+                name: "Custom endpoint".into(),
+                models: vec!["qwen2.5-0.5b".into(), "llama-3.1-8b".into()],
+            },
+        ],
+        provider: "llamacpp".into(),
+        model: "trymirai/Qwen3.5-0.8B-M".into(),
+    }));
+    state.local.set(Some(Rc::new(LocalModelsStatus {
+        enabled: true,
+        runtime_installed: true,
+        server_running: true,
+        server_base_url: Some("http://127.0.0.1:18434/v1".into()),
+        engine: Some("uzu".into()),
+        serving_engine: Some("uzu".into()),
+        serving_model: Some("trymirai/Qwen3.5-0.8B-M".into()),
+        available_engines: engines(),
+        models: vec![StagedModel {
+            id: "Qwen3-4B-Q4_K_M".into(),
+            size_label: "2.5 GB".into(),
+        }],
+        ..LocalModelsStatus::default()
+    })));
+    state
+}
+
+#[test]
+#[ignore = "writes PNG files; run with --ignored"]
+fn screenshots() {
+    let state = connected(Mode::Dark);
+    shoot("chat-empty", state);
+
+    let state = connected(Mode::Dark);
+    state.open_session("s1".into());
+    state.apply_event(Event::Opened {
+        stored_id: "s1".into(),
+        messages: vec![],
+    });
+    state.send("Draft release notes for the uzu engine support");
+    state.apply_event(Event::ReplyStarted);
+    state.apply_event(Event::Delta(
+        "## Release notes\nHermes can now run local models with **mirai uzu** on Apple Silicon.\n\n\
+         - Pick the engine under Local Models\n- Switching restarts a running server\n\n\
+         To try it from a terminal:\n```sh\nbrew install --cask mirai\nhermes serve\n```\n\
+         > uzu loads one model at a time."
+            .into(),
+    ));
+    state.apply_event(Event::ReplyDone {
+        text: String::new(),
+        failed: false,
+    });
+    shoot("chat-reply", state);
+
+    let state = connected(Mode::Light);
+    state.send("Delete the build directory");
+    state.apply_event(Event::Ask(Ask {
+        id: "srq-1".into(),
+        title: "Approval needed".into(),
+        detail: "Hermes wants to run: rm -r build".into(),
+        options: vec![
+            ("Allow once".into(), serde_json::json!({"choice": "once"})),
+            ("Deny".into(), serde_json::json!({"choice": "deny"})),
+        ],
+    }));
+    shoot("chat-approval-light", state);
+
+    let state = connected(Mode::Dark);
+    state.destination.set(Destination::LocalModels);
+    state.jobs.set(Rc::new(vec![Job {
+        job_id: "j1".into(),
+        kind: "engine-switch".into(),
+        target: "mirai uzu".into(),
+        status: "running".into(),
+        phase: "starting-server".into(),
+        detail:
+            "Starting mirai uzu with trymirai/Qwen3.5-0.8B-M (a first start downloads the model)"
+                .into(),
+        percent: Some(40.0),
+        error: None,
+    }]));
+    shoot("local-models-uzu", state);
+
+    let state = connected(Mode::Light);
+    state.destination.set(Destination::LocalModels);
+    let mut local = (*state.local.get().unwrap()).clone();
+    local.engine = Some("llamacpp".into());
+    local.serving_engine = Some("llamacpp".into());
+    local.serving_model = None;
+    local.active_model_id = Some("Qwen3-4B-Q4_K_M".into());
+    local.loaded_models = [("Qwen3-4B-Q4_K_M".to_owned(), "loaded".to_owned())].into();
+    state.local.set(Some(Rc::new(local)));
+    shoot("local-models-llamacpp-light", state);
+
+    let state = connected(Mode::Dark);
+    state.destination.set(Destination::Models);
+    shoot("models", state);
+}

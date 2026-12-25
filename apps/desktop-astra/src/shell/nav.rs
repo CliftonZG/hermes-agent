@@ -33,14 +33,25 @@ impl Destination {
         }
     }
 
-    /// A short leading glyph for the sidebar row (stand-in until the icon set is ported).
+    /// The sidebar icon (an astra SDF icon name).
     #[must_use]
-    pub const fn glyph(self) -> &'static str {
+    pub const fn icon(self) -> &'static str {
         match self {
-            Destination::Chat => "C",
-            Destination::Models => "M",
-            Destination::LocalModels => "L",
-            Destination::Settings => "S",
+            Destination::Chat => "sparkles",
+            Destination::Models => "layers",
+            Destination::LocalModels => "download",
+            Destination::Settings => "settings",
+        }
+    }
+
+    /// The menu shortcut that opens it, as shown in the sidebar.
+    #[must_use]
+    pub const fn shortcut(self) -> &'static str {
+        match self {
+            Destination::Chat => "⌘1",
+            Destination::Models => "⌘2",
+            Destination::LocalModels => "⌘3",
+            Destination::Settings => "⌘4",
         }
     }
 

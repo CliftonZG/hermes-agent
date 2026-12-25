@@ -13,12 +13,22 @@ use crate::api::model::{Job, LocalModelsStatus, ModelCatalog, SessionSummary};
 /// A change the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Write {
-    SetModel { provider: String, model: String },
-    Server { start: bool },
+    SetModel {
+        provider: String,
+        model: String,
+    },
+    Server {
+        start: bool,
+    },
     InstallRuntime,
     Quickstart,
     Activate(String),
-    SetEngine(String),
+    /// Choose the engine; `model` for a single-model engine; `start` also starts the server.
+    SetEngine {
+        engine: String,
+        model: Option<String>,
+        start: bool,
+    },
 }
 
 impl Write {
@@ -35,7 +45,14 @@ impl Write {
             Write::InstallRuntime => ("/api/local-models/runtime/install", json!({})),
             Write::Quickstart => ("/api/local-models/quickstart", json!({})),
             Write::Activate(id) => ("/api/local-models/activate", json!({"model_id": id})),
-            Write::SetEngine(name) => ("/api/local-models/engine", json!({"engine": name})),
+            Write::SetEngine {
+                engine,
+                model,
+                start,
+            } => (
+                "/api/local-models/engine",
+                json!({"engine": engine, "model": model, "start": start}),
+            ),
         }
     }
 }

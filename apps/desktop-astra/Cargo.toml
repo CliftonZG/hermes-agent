@@ -23,6 +23,9 @@ tungstenite = { version = "0.30.0", default-features = false, features = ["hands
 
 [dev-dependencies]
 # Tests drive the real layout/paint/input pipeline headlessly via astra::testing::TestScene.
+# The screenshot test rasterizes those frames on the CPU, with system fonts, to PNG files.
+astra-render-software = { path = "../../../astra-ui/crates/astra-render-software", features = ["text", "png"] }
+astra-text = { path = "../../../astra-ui/core/astra-text" }
 
 [lints.rust]
 unsafe_code = "forbid"
