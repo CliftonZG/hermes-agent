@@ -23,7 +23,9 @@ pub fn view_for(dest: Destination, palette: Palette) -> ViewNode {
     match dest {
         Destination::Chat => chat::view(palette).into_node(&mut next),
         Destination::Models => models::view(palette).into_node(&mut next),
-        Destination::LocalModels => local_models::view(palette).into_node(&mut next),
+        // The Local Models pane renders live backend status; until the app wires an ApiClient +
+        // refresh loop, the shell shows its loading state. Panels with data are driven from `app`.
+        Destination::LocalModels => local_models::loading_view(palette).into_node(&mut next),
         Destination::Settings => settings::view(palette).into_node(&mut next),
     }
 }

@@ -25,6 +25,8 @@ pub struct StatusResponse {
 
 impl StatusResponse {
     /// Whether the running backend is on the newest config schema it knows about.
+    /// Consumed by the status/update banner (upcoming increment); tested now.
+    #[allow(dead_code)]
     #[must_use]
     pub fn config_up_to_date(&self) -> bool {
         self.config_version >= self.latest_config_version
@@ -34,6 +36,7 @@ impl StatusResponse {
 /// Per-model load progress reported by the managed local runtime while a model loads into memory.
 /// Consumed by the Local Models loading UI (upcoming increment); modeled now so the status type is
 /// complete.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct LocalModelLoadProgress {
     pub stage: String,

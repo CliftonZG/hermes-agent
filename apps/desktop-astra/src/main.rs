@@ -4,9 +4,6 @@
 //! mounts the reactive root view; all UI logic lives in the modules below and is covered by
 //! headless `astra::testing::TestScene` tests.
 
-// The API client is built ahead of its first UI consumer (the status/Local Models panes, next
-// increment). It is fully covered by its own tests; allow dead code until a pane wires it in.
-#[allow(dead_code)]
 mod api;
 mod app;
 mod features;

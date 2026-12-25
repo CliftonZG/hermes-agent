@@ -89,4 +89,10 @@ missing, what was added, the test that proves it.
   the TS types, a `Transport` seam with `ApiClient` and a hermetic `FakeTransport`, coarse
   `ApiError` (transport / status / decode). 8 tests. REST request/response only; the gateway's
   WebSocket canonical/prompt protocol (chat streaming) is a later increment.
-- [ ] Local Models pane — first pane to consume the API client (next)
+- [x] **Local Models pane** — first data-backed pane. Renders `LocalModelsStatus`: readiness pill,
+  build/backend/endpoint/active-model rows, and the state-driven primary action
+  (Install/Start/Stop/Apply update). Wired into the app via a `local_models` status signal
+  (loading → loaded); actions apply optimistic local transitions until the mutating API endpoints
+  land. 7 pane tests + 2 app wiring tests.
+- [ ] Live fetch loop — drive panes from a real `ApiClient` (HTTP transport + refresh tick)
+- [ ] Chat area (transcript, composer, session list) — the core screen
