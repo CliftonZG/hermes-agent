@@ -45,10 +45,12 @@ pub fn spawn(
         };
         let _ = endpoint.send(target.clone());
         let mut protocol = Protocol::default();
+        let mut restarts = 0u32;
         loop {
             match open(&target) {
                 Ok(mut socket) => {
                     emit(Event::Connected);
+                    restarts = 0;
                     match pump(&mut socket, &mut protocol, &commands, &emit) {
                         Ok(()) => return,
                         Err(message) => emit(Event::Disconnected(message)),
@@ -60,9 +62,36 @@ pub fn spawn(
             // the rest work again instead of hitting a dead port forever. A fresh launch gets a
             // new port and token, which the REST thread picks up from the endpoint channel.
             if !process.is_running() {
-                emit(Event::Setup(
-                    "The local backend stopped. Restarting it…".into(),
-                ));
+                // Say why it died, from its own output, so a crash loop is diagnosable.
+                let log = process.recent_log();
+                emit(Event::Disconnected(if log.is_empty() {
+                    "the Hermes backend stopped".into()
+                } else {
+                    format!("the Hermes backend stopped: {log}")
+                }));
+                // Back off so a backend that crashes on every launch does not spin: 2s then up to
+                // 16s. After several failures, hand the user the setup screen with the reason.
+                restarts += 1;
+                if restarts > 4 {
+                    emit(Event::SetupFailed(if log.is_empty() {
+                        "The Hermes backend keeps stopping right after it starts.".into()
+                    } else {
+                        format!("The Hermes backend keeps stopping right after it starts: {log}")
+                    }));
+                    loop {
+                        match commands.recv() {
+                            Ok(Command::RetrySetup) => break,
+                            Ok(_) => {}
+                            Err(_) => return,
+                        }
+                    }
+                    restarts = 0;
+                }
+                let wait = (2u64 << restarts.min(3)).min(16);
+                emit(Event::Setup(format!(
+                    "The local backend stopped. Restarting it (attempt {restarts})…"
+                )));
+                std::thread::sleep(Duration::from_secs(wait));
                 match connect_or_launch(&process, &|line| emit(Event::Setup(line))) {
                     Ok(fresh) => {
                         target = fresh.clone();
@@ -70,7 +99,7 @@ pub fn spawn(
                         let _ = endpoint.send(fresh);
                         continue;
                     }
-                    Err(message) => emit(Event::Disconnected(message)),
+                    Err(message) => emit(Event::SetupFailed(message)),
                 }
             }
             std::thread::sleep(Duration::from_secs(2));

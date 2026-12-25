@@ -45,8 +45,22 @@ pub fn view(state: AppState, size: (f32, f32), th: Theme) -> impl View {
             .a11y_label("Setup log"),
     );
     if let Connection::SetupFailed(why) = &chat.connection {
+        // The full reason (often a Python traceback from the backend) as wrapped mono text, so it
+        // is readable rather than clipped — this is what diagnoses a crash.
         column = column
-            .push(banner(why.clone(), Tone::Bad, width, th))
+            .push(banner("Hermes could not start.", Tone::Bad, width, th))
+            .push(
+                text(why.clone())
+                    .font_size(th.t.meta)
+                    .mono()
+                    .foreground(rgba(th.c.danger_text))
+                    .wrap(true)
+                    .max_size(width - 32.0, 400.0)
+                    .pad(16.0)
+                    .rounded(th.r.surface)
+                    .background(rgba(th.c.code))
+                    .border(1.0, rgba(th.c.danger_stroke)),
+            )
             .push(btn("Try again", Variant::Primary, th, move || {
                 state.retry_setup()
             }));

@@ -210,3 +210,14 @@ fn switches_to_uzu_from_the_pane_and_chats_through_it() {
     assert!(!reply.is_empty());
     process.stop();
 }
+
+/// A backend that exits during startup surfaces its own error, not a bare "exited".
+#[test]
+#[ignore = "uses a fake crashing hermes"]
+fn a_crash_at_startup_reports_the_backends_error() {
+    std::env::set_var("HERMES_BIN", "/tmp/crash-hermes");
+    let process = BackendProcess::default();
+    let err = crate::api::backend::connect_or_launch(&process, &|_| {}).unwrap_err();
+    println!("err: {err}");
+    assert!(err.contains("gateway failed to bind"), "{err}");
+}

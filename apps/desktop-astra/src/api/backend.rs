@@ -3,6 +3,7 @@
 //! `HERMES_API=host:port` (+ `HERMES_API_KEY`) attaches to a running one. Otherwise the app starts
 //! `hermes serve` itself on a free port, the way the Electron desktop does, and stops it on exit.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -14,13 +15,44 @@ pub struct Endpoint {
     pub token: String,
 }
 
-/// The backend process this app started, if any. Dropping the last handle stops it.
+/// How many recent output lines to keep for a crash report.
+const LOG_TAIL: usize = 12;
+
+#[derive(Default)]
+struct Inner {
+    child: Option<Child>,
+    /// The most recent stdout+stderr lines, newest last, for diagnosing a crash.
+    log: VecDeque<String>,
+}
+
+/// The backend process this app started, if any, plus its recent output. Dropping the last handle
+/// stops it.
 #[derive(Clone, Default)]
-pub struct BackendProcess(Arc<Mutex<Option<Child>>>);
+pub struct BackendProcess(Arc<Mutex<Inner>>);
+
+impl BackendProcess {
+    fn push_log(&self, line: String) {
+        if let Ok(mut inner) = self.0.lock() {
+            inner.log.push_back(line);
+            while inner.log.len() > LOG_TAIL {
+                inner.log.pop_front();
+            }
+        }
+    }
+
+    /// The backend's recent output, for a crash message. Empty when it printed nothing.
+    #[must_use]
+    pub fn recent_log(&self) -> String {
+        self.0
+            .lock()
+            .map(|inner| inner.log.iter().cloned().collect::<Vec<_>>().join(" · "))
+            .unwrap_or_default()
+    }
+}
 
 impl BackendProcess {
     pub fn stop(&self) {
-        if let Some(mut child) = self.0.lock().ok().and_then(|mut c| c.take()) {
+        if let Some(mut child) = self.0.lock().ok().and_then(|mut c| c.child.take()) {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -30,8 +62,8 @@ impl BackendProcess {
     /// socket thread sees a dead process and relaunches it.
     #[cfg(test)]
     pub fn kill_in_place(&self) {
-        if let Ok(mut slot) = self.0.lock() {
-            if let Some(child) = slot.as_mut() {
+        if let Ok(mut inner) = self.0.lock() {
+            if let Some(child) = inner.child.as_mut() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -43,11 +75,11 @@ impl BackendProcess {
     /// to monitor or restart.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        let mut slot = match self.0.lock() {
-            Ok(slot) => slot,
+        let mut inner = match self.0.lock() {
+            Ok(inner) => inner,
             Err(_) => return true,
         };
-        match slot.as_mut() {
+        match inner.child.as_mut() {
             Some(child) => matches!(child.try_wait(), Ok(None)),
             None => true,
         }
@@ -84,6 +116,7 @@ pub fn connect_or_launch(
         .env("HERMES_DASHBOARD_SESSION_TOKEN", &token)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| {
             format!(
@@ -92,29 +125,50 @@ pub fn connect_or_launch(
             )
         })?;
     let stdout = child.stdout.take().ok_or("backend has no stdout")?;
-    if let Ok(mut slot) = process.0.lock() {
-        *slot = Some(child);
+    // stderr carries the crash: drain it on its own thread into the shared log, so a backend that
+    // dies (now or after it was ready) leaves its reason behind instead of a silent dead port.
+    if let Some(stderr) = child.stderr.take() {
+        let sink = process.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if !line.trim().is_empty() {
+                    sink.push_log(line);
+                }
+            }
+        });
+    }
+    if let Ok(mut inner) = process.0.lock() {
+        inner.child = Some(child);
     }
     let mut lines = BufReader::new(stdout).lines();
-    let mut tail = Vec::new();
     for line in lines.by_ref().map_while(Result::ok) {
         if let Some(port) = ready_port(&line) {
-            // Keep draining so the backend never blocks on a full pipe.
-            std::thread::spawn(move || lines.map_while(Result::ok).for_each(drop));
+            // Keep draining stdout into the log so the pipe never blocks and a later crash is
+            // still explained by its final output.
+            let sink = process.clone();
+            std::thread::spawn(move || {
+                for line in lines.map_while(Result::ok) {
+                    if !line.trim().is_empty() {
+                        sink.push_log(line);
+                    }
+                }
+            });
             return Ok(Endpoint {
                 authority: format!("127.0.0.1:{port}"),
                 token,
             });
         }
-        tail.push(line);
-        if tail.len() > 3 {
-            tail.remove(0);
-        }
+        process.push_log(line);
     }
-    Err(format!(
-        "`hermes serve` exited before it was ready. {}",
-        tail.join(" ")
-    ))
+    // stdout closed before a ready line: the backend exited during startup. Give stderr a beat to
+    // flush, then report its tail.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let log = process.recent_log();
+    Err(if log.is_empty() {
+        "`hermes serve` exited before it was ready.".to_owned()
+    } else {
+        format!("`hermes serve` exited before it was ready: {log}")
+    })
 }
 
 #[cfg(test)]
