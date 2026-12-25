@@ -58,9 +58,115 @@ impl ChatMessage {
     }
 }
 
+/// Apply a streamed reply event to a transcript `messages`, for the conversation `session_id`.
+///
+/// - `Start`: begin a new, empty assistant message.
+/// - `Delta`: append text to the in-progress assistant message (starting one if none is open).
+/// - `Complete`: replace the in-progress message's text with the final content when the server
+///   sends it; otherwise leave the accumulated deltas as-is.
+///
+/// Events for a different session are ignored. Returns whether the transcript changed.
+///
+/// Consumed by the chat loop once the WebSocket prompt transport lands (next increment); fully
+/// unit-tested meanwhile.
+#[allow(dead_code)]
+pub fn apply_stream_event(
+    messages: &mut Vec<ChatMessage>,
+    active_session: &str,
+    event: &crate::api::prompt::StreamEvent,
+) -> bool {
+    use crate::api::prompt::StreamEvent;
+
+    let for_session = |sid: &str| sid == active_session;
+    match event {
+        StreamEvent::Start { session_id } if for_session(session_id) => {
+            messages.push(ChatMessage::new(Role::Assistant, ""));
+            true
+        }
+        StreamEvent::Delta { session_id, text } if for_session(session_id) => {
+            match messages.last_mut() {
+                Some(m) if m.role == Role::Assistant => m.text.push_str(text),
+                _ => messages.push(ChatMessage::new(Role::Assistant, text.clone())),
+            }
+            true
+        }
+        StreamEvent::Complete { session_id, text } if for_session(session_id) => {
+            if let Some(final_text) = text {
+                match messages.last_mut() {
+                    Some(m) if m.role == Role::Assistant => m.text = final_text.clone(),
+                    _ => messages.push(ChatMessage::new(Role::Assistant, final_text.clone())),
+                }
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::prompt::StreamEvent;
+
+    #[test]
+    fn stream_events_build_up_an_assistant_reply() {
+        let mut msgs = vec![ChatMessage::new(Role::User, "capital of France?")];
+        assert!(apply_stream_event(
+            &mut msgs,
+            "s",
+            &StreamEvent::Start {
+                session_id: "s".into()
+            }
+        ));
+        assert!(apply_stream_event(
+            &mut msgs,
+            "s",
+            &StreamEvent::Delta {
+                session_id: "s".into(),
+                text: "Par".into()
+            }
+        ));
+        assert!(apply_stream_event(
+            &mut msgs,
+            "s",
+            &StreamEvent::Delta {
+                session_id: "s".into(),
+                text: "is".into()
+            }
+        ));
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].role, Role::Assistant);
+        assert_eq!(msgs[1].text, "Paris");
+    }
+
+    #[test]
+    fn complete_with_text_replaces_accumulated_deltas() {
+        let mut msgs = vec![ChatMessage::new(Role::Assistant, "partial")];
+        assert!(apply_stream_event(
+            &mut msgs,
+            "s",
+            &StreamEvent::Complete {
+                session_id: "s".into(),
+                text: Some("final answer".into())
+            }
+        ));
+        assert_eq!(msgs[0].text, "final answer");
+    }
+
+    #[test]
+    fn events_for_another_session_are_ignored() {
+        let mut msgs = vec![ChatMessage::new(Role::User, "hi")];
+        assert!(!apply_stream_event(
+            &mut msgs,
+            "active",
+            &StreamEvent::Delta {
+                session_id: "other".into(),
+                text: "x".into()
+            }
+        ));
+        assert_eq!(msgs.len(), 1);
+    }
 
     #[test]
     fn roles_deserialize_from_backend_lowercase() {

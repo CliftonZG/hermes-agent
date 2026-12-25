@@ -171,5 +171,14 @@ What a reviewer should know:
   `run_app` build closure drains the latest with `drain_latest` and applies it via
   `app::apply_snapshot` (UI thread). Per-domain resilience preserved; the poller stops on drop.
   `main` spawns it when `HERMES_API` is set (5s interval). 4 refresh tests + 2 app apply tests.
-- [ ] Real prompt/stream protocol (gateway WebSocket) for live assistant replies
+- [~] **Prompt protocol (logic)** — the socket-free core of live chat: `api::prompt` builds the
+  JSON-RPC `prompt.submit` request and decodes streamed `message.start`/`delta`/`complete` events
+  into `StreamEvent`s; `chat::message::apply_stream_event` folds those into the transcript
+  (start→new assistant msg, delta→append, complete→finalize; other-session events ignored). A
+  `PromptTransport` trait is the seam for the WebSocket adapter. 7 tests. **Deferred:** the
+  concrete WebSocket transport needs a WS library (RFC 6455 framing is too much to hand-roll
+  safely) — a deliberate dependency decision left for review rather than guessed. Once added, it
+  implements `PromptTransport` and feeds `apply_stream_event` on the UI thread (same channel
+  pattern as the refresh poller).
+- [ ] WebSocket transport implementing `PromptTransport` (needs a WS crate)
 - [ ] Native host (window lifecycle, tray, deep links, updater)

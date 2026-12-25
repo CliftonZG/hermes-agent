@@ -8,4 +8,10 @@
 pub mod client;
 pub mod http;
 pub mod model;
+// The prompt protocol (JSON-RPC prompt.submit + streamed message.* decode) is built and fully
+// unit-tested ahead of the WebSocket transport that drives it (the next increment). Allow dead
+// code until that adapter wires it into the chat loop. `apply_stream_event` lives in chat::message
+// and is likewise exercised only by tests until then.
+#[allow(dead_code)]
+pub mod prompt;
 pub mod refresh;
