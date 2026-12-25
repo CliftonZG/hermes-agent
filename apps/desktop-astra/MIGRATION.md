@@ -97,6 +97,23 @@ missing, what was added, the test that proves it.
    (`request_set_field_value`). Unblocked the chat Send button and composer auto-clear. Tests in
    `callbacks.rs` and `test_scene.rs`.
 
+## Session summary (autonomous run)
+
+Nine increments on `feat/desktop-astra` (63 tests) + six astra-ui gap fixes on
+`feat/hermes-desktop-gaps` (26 test suites). Every top-level nav destination (Chat, Models, Local
+Models, Settings) is a live, data-bound, accessible pane; the app connects to a real localhost
+backend via a dependency-free HTTP transport. All work pushed to the `CliftonZG` forks of both
+repos; nothing touches `NousResearch`. Build/clippy/fmt clean throughout.
+
+What a reviewer should know:
+- The port is faithful but not complete — it is a working vertical slice (shell + four panes +
+  live load), not the full ~1.3M-LOC Electron surface. The remaining big rocks are listed below.
+- Six framework gaps were found and fixed *in astra-ui* (see the gaps log above), each with tests:
+  these are the most reusable output of the run.
+- Build needs the toolchain override in the Build section (the sandbox can't sync the pinned
+  `stable`); `cargo fmt` follows `mod`s and reformats pre-existing non-clean files, so per-file
+  formatting was applied by hand to keep diffs scoped.
+
 ## Status
 
 - [x] Branches created (`hermes-agent-fork:feat/desktop-astra`, `astra-ui:feat/hermes-desktop-gaps`)
