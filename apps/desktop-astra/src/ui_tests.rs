@@ -656,6 +656,14 @@ fn deleting_the_open_chat_falls_back_to_a_new_chat() {
     });
     ui.state.delete_session("s1".into());
     assert_eq!(ui.writes.try_recv(), Ok(Write::DeleteSession("s1".into())));
+    // The open session is forgotten (so a reconnect does not resume the deleted chat), then the
+    // emptied last tab starts a fresh chat.
+    assert_eq!(
+        ui.commands.try_recv(),
+        Ok(Command::Forget {
+            stored_id: "s1".into()
+        })
+    );
     assert_eq!(ui.commands.try_recv(), Ok(Command::NewChat));
     assert!(ui.state.active_chat().session.is_none());
 }
@@ -667,6 +675,15 @@ fn two_sessions(ui: &Ui) {
     ui.state.sessions.set(Rc::new(vec![
         session("s1", "First"),
         session("s2", "Second"),
+    ]));
+}
+
+/// Three saved conversations, for neighbour-selection tests.
+fn three_sessions(ui: &Ui) {
+    ui.state.sessions.set(Rc::new(vec![
+        session("s1", "First"),
+        session("s2", "Second"),
+        session("s3", "Third"),
     ]));
 }
 
@@ -741,10 +758,15 @@ fn deleting_a_session_tab_closes_it_and_selects_a_neighbour() {
     assert_eq!(ui.state.tabs.get().len(), 1);
     assert_eq!(ui.state.active.get(), 0);
     assert_eq!(ui.state.active_chat().session.as_deref(), Some("s1"));
-    assert!(
-        ui.commands.try_recv().is_err(),
-        "closing one of several tabs does not start a new chat"
+    // The deleted tab's session is forgotten (stops its stream, keeps it off resume)...
+    assert_eq!(
+        ui.commands.try_recv(),
+        Ok(Command::Forget {
+            stored_id: "s2".into()
+        })
     );
+    // ...but closing one of several tabs does not start a new chat.
+    assert!(ui.commands.try_recv().is_err());
 }
 
 #[test]
@@ -763,7 +785,65 @@ fn deleting_the_last_tab_leaves_one_empty_new_chat() {
         ui.state.active_chat().session.is_none(),
         "the remaining tab is an empty New chat"
     );
+    // The deleted session is forgotten, then the emptied last tab starts a fresh chat.
+    assert_eq!(
+        ui.commands.try_recv(),
+        Ok(Command::Forget {
+            stored_id: "s1".into()
+        })
+    );
     assert_eq!(ui.commands.try_recv(), Ok(Command::NewChat));
+}
+
+#[test]
+fn closing_the_active_middle_tab_selects_the_left_neighbour() {
+    let ui = Ui::connected(Destination::Chat);
+    three_sessions(&ui);
+    // Open s1, s2, s3 as three tabs, then make the MIDDLE tab (s2) active.
+    ui.state.open_session("s1".into());
+    ui.state.open_session("s2".into());
+    ui.state.open_session("s3".into());
+    let _ = ui.commands.try_recv();
+    let _ = ui.commands.try_recv();
+    let _ = ui.commands.try_recv();
+    ui.state.select_tab(1);
+    assert_eq!(ui.state.active_chat().session.as_deref(), Some("s2"));
+    // Closing the active middle tab selects the LEFT neighbour (s1), not the right (s3).
+    ui.state.close_tab(1);
+    assert_eq!(ui.state.tabs.get().len(), 2);
+    assert_eq!(
+        ui.state.active_chat().session.as_deref(),
+        Some("s1"),
+        "the left neighbour becomes active, not the right"
+    );
+}
+
+#[test]
+fn closing_a_tab_with_a_live_session_interrupts_its_stream() {
+    let ui = Ui::connected(Destination::Chat);
+    two_sessions(&ui);
+    ui.state.open_session("s1".into());
+    ui.state.open_session("s2".into());
+    let _ = ui.commands.try_recv();
+    let _ = ui.commands.try_recv();
+    // s1 is a background tab mid-reply; closing it must forget its session so the backend stops
+    // generating into a tab that no longer exists (rather than silently discarding events).
+    ui.state.close_tab(0);
+    assert_eq!(
+        ui.commands.try_recv(),
+        Ok(Command::Forget {
+            stored_id: "s1".into()
+        }),
+        "closing a live tab forgets/interrupts its session"
+    );
+    assert!(
+        ui.state
+            .tabs
+            .get()
+            .iter()
+            .all(|t| t.session.as_deref() != Some("s1")),
+        "its tab is gone"
+    );
 }
 
 #[test]
@@ -840,8 +920,15 @@ fn clicking_a_tabs_close_control_removes_it_and_selects_a_neighbour() {
     assert_eq!(ui.state.tabs.get().len(), 1);
     assert_eq!(ui.state.active.get(), 0);
     assert_eq!(ui.state.active_chat().session.as_deref(), Some("s1"));
-    // Closing a tab keeps the conversation in the sidebar (no delete write).
+    // Closing a tab keeps the conversation in the sidebar (no delete write)...
     assert!(ui.writes.try_recv().is_err(), "the session is not deleted");
+    // ...but it forgets the session so the backgrounded reply stops streaming into nothing.
+    assert_eq!(
+        ui.commands.try_recv(),
+        Ok(Command::Forget {
+            stored_id: "s2".into()
+        })
+    );
     assert!(
         ui.commands.try_recv().is_err(),
         "closing one of several tabs starts no new chat"

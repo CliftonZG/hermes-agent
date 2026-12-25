@@ -362,15 +362,24 @@ impl AppState {
         self.active.set(index.min(self.tabs.get().len() - 1));
     }
 
-    /// Close the tab at `index` (its × control). Unlike `delete_session`, this KEEPS the stored
-    /// conversation in the sidebar — it only drops the open view. If the closed tab was active,
-    /// select a neighbour (the tab to the left, else the one that shifted into its slot). Closing
-    /// the last tab leaves one empty New chat tab and starts a fresh session for it.
-    pub fn close_tab(self, index: usize) {
-        if index >= self.tabs.get().len() {
+    /// Remove the tab at `index` from the strip, telling the gateway to forget its session (which
+    /// interrupts any background generation and keeps it off the reconnect-resume list), then
+    /// select a neighbour. Prefers the tab to the LEFT of the closed one, falling back to the tab
+    /// that shifts into the freed slot. Closing the only tab leaves one empty New chat tab and
+    /// starts a fresh session for it. Shared by `close_tab` and `delete_session` so the forget +
+    /// neighbour rule lives in one place; the caller owns the sidebar list (close keeps it,
+    /// delete drops it).
+    fn remove_tab(self, index: usize) {
+        let tabs = self.tabs.get();
+        if index >= tabs.len() {
             return;
         }
-        if self.tabs.get().len() == 1 {
+        // Forget the closed conversation's session so the backend stops generating into a tab
+        // that no longer exists and a reconnect does not resume it.
+        if let Some(stored) = tabs[index].session.clone() {
+            command(Command::Forget { stored_id: stored });
+        }
+        if tabs.len() == 1 {
             // The only tab: replace it with an empty New chat, carrying the connection.
             let connection = self.active_chat().connection.clone();
             self.tabs.set(Rc::new(vec![Rc::new(ChatState {
@@ -381,11 +390,15 @@ impl AppState {
             command(Command::NewChat);
             return;
         }
-        let mut tabs: Vec<Rc<ChatState>> = (*self.tabs.get()).clone();
+        let mut tabs: Vec<Rc<ChatState>> = (*tabs).clone();
         tabs.remove(index);
-        // Prefer the neighbour to the left, else the one that shifted into this slot.
+        // Choose the tab to focus. Prefer the neighbour to the LEFT of the closed one; if the
+        // closed tab was the leftmost, the tab that shifted into slot 0 is the next best. A tab
+        // left of the active one shifting out keeps the same conversation focused.
         let active = self.active_index();
-        let next = if active > index || active == tabs.len() {
+        let next = if active == index {
+            index.saturating_sub(1)
+        } else if active > index {
             active - 1
         } else {
             active
@@ -394,33 +407,28 @@ impl AppState {
         self.active.set(next.min(self.tabs.get().len() - 1));
     }
 
-    /// Delete a conversation. If a tab holds it, close that tab and select a neighbour (the tab to
-    /// the left, else the right); deleting the last tab leaves one empty New chat tab.
+    /// Close the tab at `index` (its × control). Unlike `delete_session`, this KEEPS the stored
+    /// conversation in the sidebar — it only drops the open view (but still forgets the live
+    /// session so background streaming stops). If the closed tab was active, select a neighbour
+    /// (the tab to the left, else the one that shifted into its slot). Closing the last tab leaves
+    /// one empty New chat tab and starts a fresh session for it.
+    pub fn close_tab(self, index: usize) {
+        self.remove_tab(index);
+    }
+
+    /// Delete a conversation. If a tab holds it, close that tab (forgetting its session) and select
+    /// a neighbour (the tab to the left, else the one that shifted in); deleting the last tab
+    /// leaves one empty New chat tab.
     pub fn delete_session(self, id: String) {
         self.close_session_menu();
         if let Some(index) = self.tab_for_session(&id) {
-            if self.tabs.get().len() == 1 {
-                // The only tab: replace it with an empty New chat, carrying the connection.
-                let connection = self.active_chat().connection.clone();
-                self.tabs.set(Rc::new(vec![Rc::new(ChatState {
-                    connection,
-                    ..ChatState::default()
-                })]));
-                self.active.set(0);
-                command(Command::NewChat);
-            } else {
-                let mut tabs: Vec<Rc<ChatState>> = (*self.tabs.get()).clone();
-                tabs.remove(index);
-                // Prefer the neighbour to the left, else the one that shifted into this slot.
-                let active = self.active_index();
-                let next = if active > index || active == tabs.len() {
-                    active - 1
-                } else {
-                    active
-                };
-                self.tabs.set(Rc::new(tabs));
-                self.active.set(next.min(self.tabs.get().len() - 1));
-            }
+            self.remove_tab(index);
+        } else {
+            // No open tab holds it, but it may still be live on the gateway (e.g. resumed then
+            // backgrounded without a tab): forget it so it stops streaming and does not resume.
+            command(Command::Forget {
+                stored_id: id.clone(),
+            });
         }
         // Drop it from the list at once; the next refresh reconciles.
         let remaining: Vec<_> = self

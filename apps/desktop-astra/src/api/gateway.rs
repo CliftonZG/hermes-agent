@@ -36,6 +36,13 @@ pub enum Command {
         /// flight.
         session: Option<String>,
     },
+    /// Forget a chat the UI closed or deleted: stop treating it as live (so its events are
+    /// dropped and no `session.interrupt` is sent on top of this) and drop it from the resume
+    /// list so a reconnect does not bring it back. Interrupts the backend if the session was
+    /// still live.
+    Forget {
+        stored_id: String,
+    },
     /// Try first-run setup again after it failed.
     RetrySetup,
 }
@@ -332,6 +339,23 @@ impl Protocol {
                         json!({"session_id": live}),
                         Pending::Other,
                     )],
+                    None => Vec::new(),
+                }
+            }
+            Command::Forget { stored_id } => {
+                // Drop it from the resume list so a reconnect does not bring it back.
+                self.stored.retain(|s| s != &stored_id);
+                // Stop treating it as live so its events are dropped, and interrupt the backend
+                // if it was still generating.
+                match self.live.remove(&stored_id) {
+                    Some(live) => {
+                        self.by_live.remove(&live);
+                        vec![self.call(
+                            "session.interrupt",
+                            json!({"session_id": live}),
+                            Pending::Other,
+                        )]
+                    }
                     None => Vec::new(),
                 }
             }
@@ -844,5 +868,62 @@ mod tests {
         };
         assert_eq!(sid, "b");
         assert_eq!(card.id, "srq-9");
+    }
+
+    // ── session teardown (forget on close/delete) ─────────────────────────────────────────────
+
+    #[test]
+    fn a_forgotten_session_is_not_resumed_on_reconnect() {
+        let mut p = Protocol::default();
+        // Open two conversations; both are remembered for resume.
+        let ra = p.on_command(Command::Open {
+            stored_id: "a".into(),
+        });
+        p.on_frame(&reply(&ra[0], json!({"session_id": "a", "messages": []})));
+        let rb = p.on_command(Command::Open {
+            stored_id: "b".into(),
+        });
+        p.on_frame(&reply(&rb[0], json!({"session_id": "b", "messages": []})));
+        // The user deletes "a": the UI tells the gateway to forget it.
+        p.on_command(Command::Forget {
+            stored_id: "a".into(),
+        });
+        // A socket drop/reconnect re-resumes the remembered sessions — but NOT the forgotten one.
+        let frames = p.on_connect();
+        let resumed: Vec<_> = frames
+            .iter()
+            .map(|f| value(f))
+            .filter(|f| f["method"] == "session.resume")
+            .map(|f| f["params"]["session_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(resumed, ["b"], "the forgotten session must not resume");
+    }
+
+    #[test]
+    fn forgetting_a_live_session_interrupts_it_and_drops_it_from_live() {
+        let mut p = Protocol::default();
+        let create = p.on_command(fresh("hi"));
+        p.on_frame(&reply(&create[0], json!({"session_id": "s1"})));
+        // Forgetting a live session sends a session.interrupt for its runtime id.
+        let frames = p.on_command(Command::Forget {
+            stored_id: "s1".into(),
+        });
+        assert_eq!(value(&frames[0])["method"], "session.interrupt");
+        assert_eq!(value(&frames[0])["params"]["session_id"], "s1");
+        // After the forget its events are dropped (no longer live).
+        assert!(p
+            .on_frame(&event("s1", "message.delta", json!({"text": "late"})))
+            .0
+            .is_empty());
+    }
+
+    #[test]
+    fn forgetting_an_unknown_session_is_a_no_op() {
+        let mut p = Protocol::default();
+        assert!(p
+            .on_command(Command::Forget {
+                stored_id: "ghost".into()
+            })
+            .is_empty());
     }
 }
