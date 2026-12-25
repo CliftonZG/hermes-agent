@@ -26,7 +26,7 @@ pub fn settings_view(
         ))
         .push(section(
             "Appearance",
-            theme_row(mode, palette, on_toggle_theme),
+            theme_row(mode, on_toggle_theme),
             palette,
         ))
         .fill_max_size()
@@ -48,22 +48,19 @@ fn section(title: &str, body: impl View + 'static, palette: Palette) -> impl Vie
         .border(1.0, palette.border)
 }
 
-/// The theme toggle row: a label and a switch reflecting dark mode.
-fn theme_row(mode: Mode, palette: Palette, on_toggle_theme: impl Fn() + 'static) -> impl View {
+/// The theme toggle row. The `switch` widget renders its own track AND the "Dark theme" label, so
+/// it stands alone — an explicit width gives its track + label room to paint (a zero/!fixed width
+/// collapses the control, which is why it was invisible in a real frame).
+fn theme_row(mode: Mode, on_toggle_theme: impl Fn() + 'static) -> impl View {
     let is_dark = matches!(mode, Mode::Dark);
-    HStack::new(12.0)
-        .push(
-            text("Theme")
-                .font_size(14.0)
-                .foreground(palette.text)
-                .fill_width(),
-        )
+    HStack::new(0.0)
         .push(
             switch("Dark theme", is_dark)
                 .a11y_label("Dark theme")
-                .on_click(on_toggle_theme),
+                .on_click(on_toggle_theme)
+                .width(200.0)
+                .height(28.0),
         )
-        .align_items(CrossAlign::Center)
         .fill_width()
 }
 
@@ -103,5 +100,28 @@ mod tests {
         });
         assert!(s.click_label_action("Dark theme"));
         assert_eq!(*toggled.borrow(), 1);
+    }
+
+    #[test]
+    fn the_theme_switch_actually_paints() {
+        // Regression: the switch was present in the semantics tree but collapsed to zero size, so
+        // it painted nothing (caught only by eye on a real GPU frame). Assert the rendered frame
+        // emits draw commands and that the switch's hit target has a non-zero size.
+        let mut s = scene();
+        let frame = s.render(settings_view(Mode::Dark, Palette::dark(), || {}));
+        assert!(
+            !frame.display_list.commands.is_empty(),
+            "the settings frame should paint something"
+        );
+        let switch_target = frame
+            .hit_targets
+            .iter()
+            .find(|t| t.action.is_some())
+            .expect("the switch should have a hit target");
+        assert!(
+            switch_target.rect.width >= 40.0 && switch_target.rect.height >= 20.0,
+            "the switch must be laid out large enough to render its 42x22 track, got {:?}",
+            switch_target.rect
+        );
     }
 }
