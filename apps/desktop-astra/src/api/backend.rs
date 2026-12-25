@@ -97,8 +97,16 @@ fn random_token() -> std::io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The outcome of one spawn attempt: a live endpoint, or the backend's exit output.
+enum Spawned {
+    Ready(Endpoint),
+    Exited(String),
+}
+
 /// Attach to `HERMES_API`, or start `hermes serve` (installing Hermes first when it is missing)
-/// and wait until it is listening. Blocks; `progress` narrates each step.
+/// and wait until it is listening. Blocks; `progress` narrates each step. When a stale backend
+/// from a previous run is already holding the host, this stops it and retries once, so a leftover
+/// server settles itself instead of blocking startup.
 pub fn connect_or_launch(
     process: &BackendProcess,
     progress: &dyn Fn(String),
@@ -109,9 +117,53 @@ pub fn connect_or_launch(
         return Ok(Endpoint { authority, token });
     }
     let bin = crate::api::setup::ensure_hermes(progress)?;
+    match spawn_serve(process, &bin, progress)? {
+        Spawned::Ready(endpoint) => Ok(endpoint),
+        Spawned::Exited(output)
+            if output.contains("already running") || output.contains("Refusing to start") =>
+        {
+            // A stale backend from a previous run owns the host; the message names its port but
+            // not its token, so stop it and start our own, which we can authenticate to.
+            progress("A previous Hermes backend is still running — restarting it…".into());
+            stop_stale(&bin);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            match spawn_serve(process, &bin, progress)? {
+                Spawned::Ready(endpoint) => Ok(endpoint),
+                Spawned::Exited(output) => Err(exit_reason(&output)),
+            }
+        }
+        Spawned::Exited(output) => Err(exit_reason(&output)),
+    }
+}
+
+/// `hermes serve --stop`, best effort: a failure here just means the retry will report the
+/// original conflict.
+fn stop_stale(bin: &std::path::Path) {
+    let _ = Command::new(bin)
+        .args(["serve", "--stop"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn exit_reason(output: &str) -> String {
+    if output.is_empty() {
+        "`hermes serve` exited before it was ready.".to_owned()
+    } else {
+        format!("`hermes serve` exited before it was ready: {output}")
+    }
+}
+
+/// Spawn `hermes serve` and wait for its ready line or exit. On exit, returns the recent output.
+fn spawn_serve(
+    process: &BackendProcess,
+    bin: &std::path::Path,
+    progress: &dyn Fn(String),
+) -> Result<Spawned, String> {
     progress("Starting Hermes".into());
     let token = random_token().map_err(|e| format!("could not create a session token: {e}"))?;
-    let mut child = Command::new(&bin)
+    let mut child = Command::new(bin)
         .args(["serve", "--host", "127.0.0.1", "--port", "0"])
         .env("HERMES_DASHBOARD_SESSION_TOKEN", &token)
         .stdin(Stdio::null())
@@ -153,22 +205,18 @@ pub fn connect_or_launch(
                     }
                 }
             });
-            return Ok(Endpoint {
+            return Ok(Spawned::Ready(Endpoint {
                 authority: format!("127.0.0.1:{port}"),
                 token,
-            });
+            }));
         }
         process.push_log(line);
     }
     // stdout closed before a ready line: the backend exited during startup. Give stderr a beat to
-    // flush, then report its tail.
+    // flush, then hand back its recent output for the caller to interpret (a conflict to recover
+    // from, or a crash to report).
     std::thread::sleep(std::time::Duration::from_millis(200));
-    let log = process.recent_log();
-    Err(if log.is_empty() {
-        "`hermes serve` exited before it was ready.".to_owned()
-    } else {
-        format!("`hermes serve` exited before it was ready: {log}")
-    })
+    Ok(Spawned::Exited(process.recent_log()))
 }
 
 #[cfg(test)]

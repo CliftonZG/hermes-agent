@@ -17,7 +17,8 @@ That is the only command. On first launch the app sets itself up and shows its p
 3. It runs `hermes serve` on a free port and stops it on exit.
 
 If a step fails, the setup screen says why and offers **Try again**. If the backend it started
-later exits, the app relaunches it on its own. Every action (start/stop, install, switch engine,
+later exits, the app relaunches it on its own. A leftover backend from a previous run (one
+already holding the host) is stopped and replaced automatically rather than blocking startup. Every action (start/stop, install, switch engine,
 quickstart) reports its outcome in a banner — a confirmation on success, a plain reason on
 failure (a refused connection reads as "the backend isn't running"). To attach to a running
 backend instead, set `HERMES_API=host:port` and `HERMES_API_KEY`.

@@ -221,3 +221,53 @@ fn a_crash_at_startup_reports_the_backends_error() {
     println!("err: {err}");
     assert!(err.contains("gateway failed to bind"), "{err}");
 }
+
+/// A stale backend from a previous run is settled automatically: with one already holding the
+/// host, connect_or_launch stops it and brings up a fresh one instead of failing.
+#[test]
+#[ignore = "needs a real backend"]
+fn a_stale_backend_is_settled_automatically() {
+    use crate::api::backend::connect_or_launch;
+    // A first backend holds the host.
+    let stale = BackendProcess::default();
+    let first = connect_or_launch(&stale, &|l| println!("stale: {l}")).expect("first backend");
+    println!("stale on {}", first.authority);
+
+    // A second launch (a fresh app) must recover rather than fail.
+    let process = BackendProcess::default();
+    let fresh =
+        connect_or_launch(&process, &|l| println!("fresh: {l}")).expect("recovered backend");
+    println!("fresh on {}", fresh.authority);
+    assert!(process.is_running(), "a backend we own should be running");
+    process.stop();
+    stale.stop();
+}
+
+/// The conflict-recovery path itself: a fake hermes that refuses while a marker exists, honors
+/// --stop, then starts. connect_or_launch must stop the stale one and come up.
+#[test]
+#[ignore = "uses a fake flaky hermes"]
+fn conflict_recovery_stops_and_retries() {
+    use crate::api::backend::connect_or_launch;
+    std::env::set_var("HERMES_BIN", "/projects/sandbox/fakebin/flaky-hermes");
+    let _ = std::fs::remove_file("/projects/sandbox/fakebin/flaky.state");
+    // Pre-create the marker so the FIRST attempt sees "already running".
+    std::fs::write("/projects/sandbox/fakebin/flaky.state", "x").unwrap();
+    let process = BackendProcess::default();
+    let lines = std::cell::RefCell::new(Vec::new());
+    let endpoint = connect_or_launch(&process, &|l| {
+        println!("p: {l}");
+        lines.borrow_mut().push(l);
+    })
+    .expect("recovered");
+    assert_eq!(endpoint.authority, "127.0.0.1:55999");
+    assert!(
+        lines
+            .borrow()
+            .iter()
+            .any(|l| l.contains("previous Hermes backend is still running")),
+        "{:?}",
+        lines.borrow()
+    );
+    process.stop();
+}
