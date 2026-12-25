@@ -355,6 +355,45 @@ impl AppState {
         self.renaming.set(None);
     }
 
+    /// Switch to the tab at `index` (clicking its chip in the strip).
+    pub fn select_tab(self, index: usize) {
+        self.destination.set(Destination::Chat);
+        self.close_session_menu();
+        self.active.set(index.min(self.tabs.get().len() - 1));
+    }
+
+    /// Close the tab at `index` (its × control). Unlike `delete_session`, this KEEPS the stored
+    /// conversation in the sidebar — it only drops the open view. If the closed tab was active,
+    /// select a neighbour (the tab to the left, else the one that shifted into its slot). Closing
+    /// the last tab leaves one empty New chat tab and starts a fresh session for it.
+    pub fn close_tab(self, index: usize) {
+        if index >= self.tabs.get().len() {
+            return;
+        }
+        if self.tabs.get().len() == 1 {
+            // The only tab: replace it with an empty New chat, carrying the connection.
+            let connection = self.active_chat().connection.clone();
+            self.tabs.set(Rc::new(vec![Rc::new(ChatState {
+                connection,
+                ..ChatState::default()
+            })]));
+            self.active.set(0);
+            command(Command::NewChat);
+            return;
+        }
+        let mut tabs: Vec<Rc<ChatState>> = (*self.tabs.get()).clone();
+        tabs.remove(index);
+        // Prefer the neighbour to the left, else the one that shifted into this slot.
+        let active = self.active_index();
+        let next = if active > index || active == tabs.len() {
+            active - 1
+        } else {
+            active
+        };
+        self.tabs.set(Rc::new(tabs));
+        self.active.set(next.min(self.tabs.get().len() - 1));
+    }
+
     /// Delete a conversation. If a tab holds it, close that tab and select a neighbour (the tab to
     /// the left, else the right); deleting the last tab leaves one empty New chat tab.
     pub fn delete_session(self, id: String) {

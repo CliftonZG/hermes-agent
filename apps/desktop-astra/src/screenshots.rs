@@ -184,6 +184,21 @@ fn screenshots() {
     reply(state);
     shoot("chat-reply", state);
 
+    // Two conversations open as tabs, so the strip shows 2+ chips (the × and + icons are GPU-only
+    // and do not render here; the tab titles and chip boxes do).
+    let state = connected(Mode::Dark);
+    state.open_session("s1".into());
+    state.apply_event(Event::Opened {
+        stored_id: "s1".into(),
+        messages: vec![],
+    });
+    state.open_session("s2".into());
+    state.apply_event(Event::Opened {
+        stored_id: "s2".into(),
+        messages: vec![],
+    });
+    shoot("chat-tabs", state);
+
     let state = connected(Mode::Dark);
     state.open_session("s1".into());
     state.apply_event(Event::Opened {

@@ -41,12 +41,23 @@ Oswald titles over Mona Sans, navy layers and one brand blue, with eight accents
 second built-in. More load from JSON files in `~/.hermes/desktop/design-systems/`. Settings ›
 Appearance switches system, dark/light and accent.
 
+The gateway Protocol tracks multiple live sessions at once and tags each outbound event with its
+session id, so background conversations keep streaming instead of being dropped (matching the
+Electron desktop). The app routes a session-tagged event to the tab that holds that conversation;
+connection-global events (Setup/SetupFailed/Connected/Disconnected) stay untagged and apply to
+every tab.
+
 ## Works against the real backend
 
 - Chat with streamed replies, Markdown (headings, lists, quotes, code), tool-call cards (the
   agent's tool runs shown inline with status and result, failures in red), a working row, stop,
   with motion: a new reply fades and slides in (~260ms), the wait indicator breathes.
   conversations grouped by recency, approval and single-question prompts.
+- Multiple chat tabs: a horizontal strip across the top of the chat stage with one chip per open
+  conversation. Click a chip to switch, each chip has its own close ×, and a trailing + opens a
+  new chat. Closing a tab keeps the conversation in the sidebar list (only the open view is
+  dropped); closing the last tab leaves one empty New chat. Background tabs keep streaming — a
+  reply on a tab you are not looking at keeps arriving without yanking the active tab's scroll.
 - Model picker (`/api/model/options`, `/api/model/set`).
 - Local models: status, jobs with progress, install, quickstart, start/stop, activate, engine
   choice and install.
@@ -60,7 +71,7 @@ messaging, tray, deep links, updater.
 
 ## Tests
 
-`cargo test` is headless (56 tests). Ignored tests need the network or a backend:
+`cargo test` is headless (84 tests). Ignored tests need the network or a backend:
 
 ```sh
 cargo test first_launch -- --ignored --nocapture        # installs Hermes into the checkout

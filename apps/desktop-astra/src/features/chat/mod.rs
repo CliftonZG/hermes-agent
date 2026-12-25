@@ -6,6 +6,7 @@ pub mod composer;
 pub mod markdown;
 pub mod session_list;
 pub mod state;
+pub mod tabs;
 pub mod tool_card;
 pub mod transcript;
 
@@ -122,7 +123,6 @@ fn model_chip(state: AppState, th: Theme) -> impl View {
 pub fn stage(state: AppState, frame: (f32, f32), th: Theme) -> impl View {
     let (width, height) = frame;
     let chat = state.active_chat();
-    let sessions = state.sessions.get();
     let column = column_width(width, th);
 
     let notice = match &chat.connection {
@@ -136,16 +136,9 @@ pub fn stage(state: AppState, frame: (f32, f32), th: Theme) -> impl View {
         Connection::Up => None,
     };
 
+    // The tab strip shows the active conversation's title, so the header keeps only the model chip
+    // (matching Electron, where the tab IS the title).
     let header = HStack::new(12.0)
-        .push(
-            text(title(&chat, &sessions))
-                .font_size(th.t.body)
-                .medium()
-                .foreground(rgba(th.c.text))
-                .max_lines(1)
-                .ellipsis()
-                .max_size((width - 360.0).max(120.0), 22.0),
-        )
         .push(spacer())
         .push(model_chip(state, th))
         .align_items(CrossAlign::Center)
@@ -157,7 +150,7 @@ pub fn stage(state: AppState, frame: (f32, f32), th: Theme) -> impl View {
     let ask_height = if chat.ask.is_some() { 170.0 } else { 0.0 };
     let notice_height = if notice.is_some() { 56.0 } else { 0.0 };
     let transcript_height =
-        (height - 52.0 - composer_height - ask_height - notice_height).max(160.0);
+        (height - 52.0 - tabs::HEIGHT - composer_height - ask_height - notice_height).max(160.0);
 
     let center = |view: astra::widgets::ViewNode| {
         HStack::new(0.0)
@@ -165,7 +158,9 @@ pub fn stage(state: AppState, frame: (f32, f32), th: Theme) -> impl View {
             .width(width)
             .justify_content(MainJustify::Center)
     };
-    let mut layout = VStack::new(0.0).push(header);
+    let mut layout = VStack::new(0.0)
+        .push(tabs::tab_strip(state, width, th))
+        .push(header);
     if let Some((message, tone)) = notice {
         layout = layout.push(center(node(
             container(banner(message, tone, column, th)).pad_xy(0.0, 6.0),

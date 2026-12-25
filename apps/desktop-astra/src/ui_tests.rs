@@ -790,6 +790,76 @@ fn a_delta_for_a_background_tab_updates_it_without_touching_the_active_tab() {
     );
 }
 
+// ── tab strip (the view) ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_strip_shows_a_chip_per_open_tab_and_marks_the_active_one() {
+    let mut ui = Ui::connected(Destination::Chat);
+    two_sessions(&ui);
+    ui.state.open_session("s1".into());
+    ui.state.open_session("s2".into());
+    // Both titles are chips in the strip, and the active (s2) chip reads selected.
+    assert!(ui.shows("First"));
+    assert!(ui.shows("Second"));
+    assert!(ui.shows_selected("Second"), "the active tab reads selected");
+    assert!(
+        !ui.shows_selected("First"),
+        "the background tab is not selected"
+    );
+}
+
+#[test]
+fn clicking_a_background_tab_switches_to_it() {
+    let mut ui = Ui::connected(Destination::Chat);
+    two_sessions(&ui);
+    ui.state.open_session("s1".into());
+    ui.state.open_session("s2".into());
+    let _ = ui.commands.try_recv();
+    let _ = ui.commands.try_recv();
+    // s1 is the background tab; clicking its chip makes it active with no reload command.
+    ui.click("First");
+    assert_eq!(ui.state.active.get(), 0);
+    assert_eq!(ui.state.active_chat().session.as_deref(), Some("s1"));
+    assert!(ui.shows_selected("First"));
+    assert!(
+        ui.commands.try_recv().is_err(),
+        "switching tabs sends no command"
+    );
+}
+
+#[test]
+fn clicking_a_tabs_close_control_removes_it_and_selects_a_neighbour() {
+    let mut ui = Ui::connected(Destination::Chat);
+    two_sessions(&ui);
+    ui.state.open_session("s1".into());
+    ui.state.open_session("s2".into());
+    let _ = ui.commands.try_recv();
+    let _ = ui.commands.try_recv();
+    // Close the active s2 chip via its × control; its neighbour s1 becomes active.
+    ui.click("Close Second");
+    assert_eq!(ui.state.tabs.get().len(), 1);
+    assert_eq!(ui.state.active.get(), 0);
+    assert_eq!(ui.state.active_chat().session.as_deref(), Some("s1"));
+    // Closing a tab keeps the conversation in the sidebar (no delete write).
+    assert!(ui.writes.try_recv().is_err(), "the session is not deleted");
+    assert!(
+        ui.commands.try_recv().is_err(),
+        "closing one of several tabs starts no new chat"
+    );
+}
+
+#[test]
+fn clicking_the_strips_plus_starts_a_new_chat_tab() {
+    let mut ui = Ui::connected(Destination::Chat);
+    two_sessions(&ui);
+    ui.state.open_session("s1".into());
+    let _ = ui.commands.try_recv();
+    ui.click("New chat");
+    assert_eq!(ui.commands.try_recv(), Ok(Command::NewChat));
+    assert_eq!(ui.state.tabs.get().len(), 2);
+    assert!(ui.state.active_chat().session.is_none());
+}
+
 // ── first launch ────────────────────────────────────────────────────────────────────────────
 
 #[test]
