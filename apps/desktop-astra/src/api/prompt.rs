@@ -105,11 +105,12 @@ pub fn decode_event(raw: &str) -> StreamEvent {
 
 /// The transport that carries prompt requests and yields reply events. Implemented by a WebSocket
 /// adapter in a live app (needs a WS library); abstracted here so the protocol logic above is
-/// testable with a fake and the socket is a swappable detail. The concrete WS adapter and its
-/// wiring into the chat loop are the next increment, so this seam has no consumer in-tree yet.
-#[allow(dead_code)]
+/// testable with a fake and the socket is a swappable detail. Implemented by `api::ws`.
 pub trait PromptTransport {
-    /// Send a serialized JSON-RPC request.
+    /// Send a serialized JSON-RPC request. The live app enqueues sends through the transport's own
+    /// channel (`WsPromptTransport::sender`) for cheap cloning into the submit handler, so this
+    /// trait method is exercised by transport tests rather than the binary's hot path.
+    #[allow(dead_code)]
     fn send(&self, wire: &str) -> Result<(), crate::api::client::ApiError>;
     /// Try to receive the next event line without blocking; `None` when nothing is queued.
     fn try_next_event(&self) -> Option<String>;

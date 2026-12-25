@@ -87,6 +87,20 @@ pub fn apply_snapshot(snapshot: crate::api::refresh::BackendSnapshot, state: App
     }
 }
 
+/// Fold a decoded stream event into the transcript signal for the active session. UI-thread only.
+/// Returns whether the transcript changed.
+pub fn apply_stream_event(state: AppState, event: &crate::api::prompt::StreamEvent) -> bool {
+    let session = state.active_session.get();
+    let session_id = session.as_deref().unwrap_or("default");
+    let mut messages: Vec<ChatMessage> = (*state.messages.get()).clone();
+    if features::chat::message::apply_stream_event(&mut messages, session_id, event) {
+        state.messages.set(Rc::new(messages));
+        true
+    } else {
+        false
+    }
+}
+
 /// Build the root view for `state`. Pure in `state`: given the same signals it produces the same
 /// tree, so it can be mounted by `run_app` or driven headlessly in tests.
 #[must_use]
@@ -154,10 +168,51 @@ fn settings_content(state: AppState, palette: Palette) -> astra::widgets::ViewNo
     .into_node(&mut next)
 }
 
-/// Chat pane bound to the transcript signal. Submitting a message appends it to the transcript
-/// (and, for now, a canned assistant reply so the conversation visibly advances) until the live
-/// prompt/stream protocol lands. Clearing the composer input after send awaits a framework hook to
-/// write a field from a submit handler.
+std::thread_local! {
+    /// Outbound prompt sender, installed by `main` when a WebSocket prompt transport is connected.
+    /// The chat submit handler sends a JSON-RPC `prompt.submit` through it; the assistant reply
+    /// streams back via the transport's event channel (drained in the build closure). `None` when
+    /// no backend is connected, in which case submit just records the user message locally.
+    static PROMPT_OUT: std::cell::RefCell<Option<std::sync::mpsc::Sender<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install (or clear) the outbound prompt sender. Called by `main` after connecting the WS
+/// transport. UI thread only.
+pub fn set_prompt_sender(sender: Option<std::sync::mpsc::Sender<String>>) {
+    PROMPT_OUT.with(|cell| *cell.borrow_mut() = sender);
+}
+
+std::thread_local! {
+    /// Monotonic counter for submission ids (idempotency keys). A counter plus the process-unique
+    /// thread-local suffices without pulling a UUID dependency; the backend only needs uniqueness
+    /// within a connection.
+    static SUBMISSION_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A fresh submission id for a `prompt.submit`.
+fn next_submission_id() -> String {
+    SUBMISSION_SEQ.with(|c| {
+        let n = c.get() + 1;
+        c.set(n);
+        format!("sub-{n}")
+    })
+}
+
+/// Send a `prompt.submit` over the installed transport, if any. Returns whether it was sent.
+fn send_prompt(session_id: &str, submission_id: &str, text: &str) -> bool {
+    PROMPT_OUT.with(|cell| {
+        if let Some(tx) = cell.borrow().as_ref() {
+            let wire = crate::api::prompt::build_submit(session_id, submission_id, text).to_wire();
+            return tx.send(wire).is_ok();
+        }
+        false
+    })
+}
+
+/// Chat pane bound to the transcript signal. Submitting appends the user message, then either
+/// sends it to the backend over the prompt transport (the assistant reply streams in via
+/// `apply_stream_event`) or, when no backend is connected, stops there.
 fn chat_content(state: AppState, palette: Palette) -> astra::widgets::ViewNode {
     use astra::widgets::View;
     let mut next = 0;
@@ -166,6 +221,7 @@ fn chat_content(state: AppState, palette: Palette) -> astra::widgets::ViewNode {
     let active = state.active_session.get();
     let msgs = state.messages;
     let active_sig = state.active_session;
+    let active_for_submit = active.clone();
     features::chat::conversation_view(
         &sessions,
         active.as_deref(),
@@ -180,11 +236,12 @@ fn chat_content(state: AppState, palette: Palette) -> astra::widgets::ViewNode {
             }
             let mut updated: Vec<ChatMessage> = (*msgs.get()).clone();
             updated.push(ChatMessage::new(Role::User, trimmed));
-            updated.push(ChatMessage::new(
-                Role::Assistant,
-                "(the assistant reply will stream here once the prompt protocol is wired)",
-            ));
             msgs.set(Rc::new(updated));
+            // Route to the backend when connected; the reply streams back as message.* events.
+            // The session id defaults to "default" when none is selected (new conversation).
+            let session = active_for_submit.as_deref().unwrap_or("default");
+            let submission_id = next_submission_id();
+            send_prompt(session, &submission_id, trimmed);
         },
         move |session_id| active_sig.set(Some(session_id)),
     )
@@ -362,12 +419,12 @@ mod tests {
         });
         assert!(outcome.handled);
 
-        // The transcript now holds the user message (and the placeholder assistant reply).
+        // The transcript now holds the user message. With no prompt transport connected in the
+        // test, no assistant reply is synthesized — it would stream in via message.* events.
         let msgs = state.messages.get();
-        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].role, Role::User);
         assert_eq!(msgs[0].text, "what time is it?");
-        assert_eq!(msgs[1].role, Role::Assistant);
 
         // And a re-render shows the user's bubble.
         let frame = s.render_with(move || root_view(state));
@@ -378,6 +435,55 @@ mod tests {
                 .any(|n| n.label == "You: what time is it?"),
             "the submitted message should appear in the transcript"
         );
+    }
+
+    #[test]
+    fn submit_sends_over_the_prompt_transport_when_connected() {
+        use crate::api::prompt::StreamEvent;
+
+        let state = AppState::new();
+        // Install a fake outbound sender capturing the submitted wire frames.
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        set_prompt_sender(Some(tx));
+
+        let mut s = scene();
+        s.render_with(move || root_view(state));
+        s.focus_field(crate::features::chat::composer::COMPOSER_FIELD_ID);
+        s.set_field_value(crate::features::chat::composer::COMPOSER_FIELD_ID, "ping");
+        s.dispatch(astra::prelude::UiEvent::KeyDown {
+            key: "Enter".into(),
+            mods: astra::events::KeyMods::default(),
+        });
+
+        // The user message appended, and a prompt.submit was sent over the transport.
+        assert_eq!(state.messages.get().len(), 1);
+        let wire = rx
+            .try_recv()
+            .expect("a prompt.submit should have been sent");
+        let v: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(v["method"], "prompt.submit");
+        assert_eq!(v["params"]["input"], "ping");
+
+        // A streamed reply folds into the transcript (session "default" when none selected).
+        apply_stream_event(
+            state,
+            &StreamEvent::Start {
+                session_id: "default".into(),
+            },
+        );
+        apply_stream_event(
+            state,
+            &StreamEvent::Delta {
+                session_id: "default".into(),
+                text: "pong".into(),
+            },
+        );
+        let msgs = state.messages.get();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].role, Role::Assistant);
+        assert_eq!(msgs[1].text, "pong");
+
+        set_prompt_sender(None); // reset the thread-local for other tests
     }
 
     #[test]

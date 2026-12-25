@@ -20,8 +20,12 @@ use std::time::Duration;
 
 use api::client::ApiClient;
 use api::http::HttpTransport;
+use api::prompt::{decode_event, PromptTransport};
 use api::refresh::{drain_latest, Poller};
-use app::{apply_snapshot, root_view, AppState, SESSIONS_LIMIT};
+use api::ws::WsPromptTransport;
+use app::{
+    apply_snapshot, apply_stream_event, root_view, set_prompt_sender, AppState, SESSIONS_LIMIT,
+};
 use astra_app::{run_app, AppConfig};
 use native::{apply_intent, AppIntent};
 
@@ -38,12 +42,24 @@ fn main() {
     // `_poller` is held for the process lifetime; dropping it stops the thread.
     let mut poller_rx = None;
     let mut _poller = None;
+    let mut prompt_ws: Option<WsPromptTransport> = None;
     if let Ok(authority) = std::env::var("HERMES_API") {
         let bearer = std::env::var("HERMES_API_KEY").ok();
-        let client = ApiClient::new(HttpTransport::new(authority, bearer));
+        let client = ApiClient::new(HttpTransport::new(authority.clone(), bearer.clone()));
         let (poller, rx) = Poller::spawn(client, SESSIONS_LIMIT, REFRESH_INTERVAL);
         _poller = Some(poller);
         poller_rx = Some(rx);
+
+        // Connect the prompt stream. On success, hand the app an outbound sender so the chat
+        // submit handler sends prompt.submit; its reply streams back as message.* events drained
+        // below. A failed connect leaves the composer local-only (user messages still append).
+        match WsPromptTransport::connect(&authority, bearer.as_deref()) {
+            Ok(ws) => {
+                set_prompt_sender(Some(ws.sender()));
+                prompt_ws = Some(ws);
+            }
+            Err(e) => eprintln!("hermes: prompt stream unavailable: {e}"),
+        }
     }
 
     // Start with the Hermes palette's tokens so widget painting (scroll surfaces, controls) matches
@@ -75,6 +91,12 @@ fn main() {
             if apply_intent(intent, state) {
                 // Quit: run_app owns the event loop and exposes no exit hook, so exit the process.
                 std::process::exit(0);
+            }
+        }
+        // Drain streamed prompt reply events and fold them into the transcript on the UI thread.
+        if let Some(ws) = prompt_ws.as_ref() {
+            while let Some(line) = ws.try_next_event() {
+                apply_stream_event(state, &decode_event(&line));
             }
         }
         root_view(state)

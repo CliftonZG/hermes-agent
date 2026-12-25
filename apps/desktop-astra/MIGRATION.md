@@ -171,16 +171,17 @@ What a reviewer should know:
   `run_app` build closure drains the latest with `drain_latest` and applies it via
   `app::apply_snapshot` (UI thread). Per-domain resilience preserved; the poller stops on drop.
   `main` spawns it when `HERMES_API` is set (5s interval). 4 refresh tests + 2 app apply tests.
-- [~] **Prompt protocol (logic)** — the socket-free core of live chat: `api::prompt` builds the
-  JSON-RPC `prompt.submit` request and decodes streamed `message.start`/`delta`/`complete` events
-  into `StreamEvent`s; `chat::message::apply_stream_event` folds those into the transcript
-  (start→new assistant msg, delta→append, complete→finalize; other-session events ignored). A
-  `PromptTransport` trait is the seam for the WebSocket adapter. 7 tests. **Deferred:** the
-  concrete WebSocket transport needs a WS library (RFC 6455 framing is too much to hand-roll
-  safely) — a deliberate dependency decision left for review rather than guessed. Once added, it
-  implements `PromptTransport` and feeds `apply_stream_event` on the UI thread (same channel
-  pattern as the refresh poller).
-- [ ] WebSocket transport implementing `PromptTransport` (needs a WS crate)
+- [x] **Live chat streaming (prompt protocol + WebSocket)** — `api::prompt` builds the JSON-RPC
+  `prompt.submit` and decodes streamed `message.start`/`delta`/`complete` into `StreamEvent`s;
+  `chat::message::apply_stream_event` folds them into the transcript. `api::ws::WsPromptTransport`
+  (tungstenite, `handshake` feature only, plain `ws://`) implements `PromptTransport` on a
+  background I/O thread: outbound `prompt.submit` frames queue from the UI thread, inbound event
+  frames land on a channel the build closure drains and applies on the UI thread. The composer
+  submit now sends over the transport when connected (reply streams in); `main` connects to
+  `ws://HERMES_API/api/ws`. Validated by a real-socket round-trip test (handshake → submit →
+  decode start/delta/complete) plus app-level submit/stream tests. **Dependency added:**
+  `tungstenite` 0.30 with only the `handshake` feature (http/httparse/sha1/data-encoding; no TLS,
+  no tokio) — the one deliberate external dep, for the localhost gateway socket.
 - [~] **Native host — application menu** — `native` module: a declarative app menu (Hermes/File/
   View with New Chat, per-pane navigation, Toggle Theme, Quit + accelerators), a pure
   `intent_for_action` map to a `Send` `AppIntent`, and `apply_intent` that mutates signals on the

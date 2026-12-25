@@ -66,10 +66,6 @@ impl ChatMessage {
 ///   sends it; otherwise leave the accumulated deltas as-is.
 ///
 /// Events for a different session are ignored. Returns whether the transcript changed.
-///
-/// Consumed by the chat loop once the WebSocket prompt transport lands (next increment); fully
-/// unit-tested meanwhile.
-#[allow(dead_code)]
 pub fn apply_stream_event(
     messages: &mut Vec<ChatMessage>,
     active_session: &str,

@@ -17,6 +17,9 @@ astra-app = { path = "../../../astra-ui/crates/astra-app" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Blocking WebSocket client for the gateway prompt stream. Only the `handshake` feature (http/
+# httparse/sha1/data-encoding) — plain ws:// for the localhost gateway, no TLS, no tokio.
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
 # Tests drive the real layout/paint/input pipeline headlessly via astra::testing::TestScene.
