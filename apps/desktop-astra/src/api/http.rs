@@ -81,6 +81,14 @@ impl Transport for HttpTransport {
     fn post(&self, path: &str, body: String) -> Result<RawResponse, ApiError> {
         self.request("POST", path, Some(&body))
     }
+
+    fn patch(&self, path: &str, body: String) -> Result<RawResponse, ApiError> {
+        self.request("PATCH", path, Some(&body))
+    }
+
+    fn delete(&self, path: &str) -> Result<RawResponse, ApiError> {
+        self.request("DELETE", path, None)
+    }
 }
 
 /// Parse an HTTP/1.1 response into status + body. Tolerant: needs a status line and the blank line

@@ -126,6 +126,10 @@ pub struct AppState {
     /// The engine the user just picked, shown as selected until a snapshot confirms it. Keeps the
     /// pane responsive while the write round-trips (or while the backend is still starting).
     pending_engine: CxSignal<Option<String>>,
+    /// The chat whose context menu is open, if any.
+    pub menu_session: CxSignal<Option<String>>,
+    /// The chat being renamed inline, if any.
+    pub renaming: CxSignal<Option<String>>,
 }
 
 impl AppState {
@@ -148,6 +152,8 @@ impl AppState {
             notice: signal(None),
             warmed: signal(false),
             pending_engine: signal(None),
+            menu_session: signal(None),
+            renaming: signal(None),
         }
     }
 
@@ -210,6 +216,7 @@ impl AppState {
 
     pub fn new_chat(self) {
         self.destination.set(Destination::Chat);
+        self.close_session_menu();
         self.update_chat(|chat| {
             *chat = ChatState {
                 connection: chat.connection.clone(),
@@ -221,6 +228,11 @@ impl AppState {
 
     pub fn open_session(self, stored_id: String) {
         self.destination.set(Destination::Chat);
+        self.close_session_menu();
+        // Clicking the chat that is already open is a no-op, not a reload.
+        if self.chat.get().session.as_deref() == Some(stored_id.as_str()) {
+            return;
+        }
         self.update_chat(|chat| {
             chat.session = Some(stored_id.clone());
             chat.messages.clear();
@@ -230,6 +242,66 @@ impl AppState {
             chat.activity = "Loading conversation…".into();
         });
         command(Command::Open { stored_id });
+    }
+
+    /// Open the row's context menu (right-click or the ⋯ button).
+    pub fn open_session_menu(self, id: String) {
+        self.renaming.set(None);
+        self.menu_session.set(Some(id));
+    }
+
+    pub fn close_session_menu(self) {
+        self.menu_session.set(None);
+        self.renaming.set(None);
+    }
+
+    /// Delete a conversation. If it is the open one, fall back to a new chat.
+    pub fn delete_session(self, id: String) {
+        self.close_session_menu();
+        if self.chat.get().session.as_deref() == Some(id.as_str()) {
+            self.new_chat();
+        }
+        // Drop it from the list at once; the next refresh reconciles.
+        let remaining: Vec<_> = self
+            .sessions
+            .get()
+            .iter()
+            .filter(|s| s.id != id)
+            .cloned()
+            .collect();
+        self.sessions.set(Rc::new(remaining));
+        write(Write::DeleteSession(id));
+    }
+
+    /// Start an inline rename for a conversation.
+    pub fn begin_rename(self, id: String) {
+        self.menu_session.set(None);
+        self.renaming.set(Some(id));
+    }
+
+    pub fn commit_rename(self, id: String, title: String) {
+        self.renaming.set(None);
+        let title = title.trim().to_owned();
+        if title.is_empty() {
+            return;
+        }
+        // Reflect the new title immediately.
+        let updated: Vec<_> = self
+            .sessions
+            .get()
+            .iter()
+            .map(|s| {
+                if s.id == id {
+                    let mut s = s.clone();
+                    s.title = Some(title.clone());
+                    s
+                } else {
+                    s.clone()
+                }
+            })
+            .collect();
+        self.sessions.set(Rc::new(updated));
+        write(Write::RenameSession { id, title });
     }
 
     /// True when the main model runs on the managed local runtime.

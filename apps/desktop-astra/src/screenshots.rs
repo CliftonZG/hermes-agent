@@ -173,6 +173,10 @@ fn screenshots() {
     shoot("chat-empty", state);
 
     let state = connected(Mode::Dark);
+    state.menu_session.set(Some("s1".into()));
+    shoot("chat-menu", state);
+
+    let state = connected(Mode::Dark);
     state.catalog.set(Rc::new(ModelCatalog::default()));
     shoot("chat-no-model", state);
 

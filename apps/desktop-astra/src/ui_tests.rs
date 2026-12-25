@@ -7,7 +7,9 @@ use astra::prelude::*;
 use astra::testing::{SceneSnapshot, TestScene};
 
 use crate::api::gateway::{Ask, Command, Event};
-use crate::api::model::{EngineInfo, Job, LocalModelsStatus, ModelCatalog, Provider};
+use crate::api::model::{
+    EngineInfo, Job, LocalModelsStatus, ModelCatalog, Provider, SessionSummary,
+};
 use crate::api::rest::{Snapshot, Write};
 use crate::app::{connect_outbox, rail_status, root_view, AppState, Outbox};
 use crate::design::Mode;
@@ -80,6 +82,23 @@ impl Ui {
         self.frame()
             .get_by_label(label)
             .is_some_and(|n| n.state.selected == Some(true))
+    }
+
+    fn right_click(&mut self, label: &str) {
+        self.frame();
+        assert!(
+            self.scene.right_click_label_action(label),
+            "nothing to right-click for {label}"
+        );
+    }
+}
+
+fn session(id: &str, title: &str) -> SessionSummary {
+    SessionSummary {
+        id: id.into(),
+        title: Some(title.into()),
+        message_count: 2,
+        ..SessionSummary::default()
     }
 }
 
@@ -458,6 +477,111 @@ fn the_rail_switches_mode() {
     let mut ui = Ui::connected(Destination::Chat);
     ui.click("Switch to light mode");
     assert_eq!(ui.state.mode(), Mode::Light);
+}
+
+// ── chat list: open, menu, rename, delete ───────────────────────────────────────────────────
+
+#[test]
+fn reopening_the_same_chat_does_not_reload_it() {
+    let mut ui = Ui::connected(Destination::Chat);
+    ui.state.sessions.set(Rc::new(vec![
+        session("s1", "First"),
+        session("s2", "Second"),
+    ]));
+    ui.click("First");
+    assert_eq!(
+        ui.commands.try_recv(),
+        Ok(Command::Open {
+            stored_id: "s1".into()
+        })
+    );
+    // The conversation loads.
+    ui.state.apply_event(Event::Opened {
+        stored_id: "s1".into(),
+        messages: vec![],
+    });
+    ui.state.apply_event(Event::Delta("hello".into()));
+    // Clicking the already-open chat is a no-op: no reload command, messages intact.
+    ui.click("First");
+    assert!(
+        ui.commands.try_recv().is_err(),
+        "re-opening the open chat must not reload it"
+    );
+    assert!(
+        !ui.state.chat.get().messages.is_empty(),
+        "its messages are kept"
+    );
+}
+
+#[test]
+fn right_click_opens_the_chat_menu_and_delete_removes_the_row() {
+    let mut ui = Ui::connected(Destination::Chat);
+    ui.state.sessions.set(Rc::new(vec![
+        session("s1", "Keeper"),
+        session("s2", "Doomed"),
+    ]));
+    ui.right_click("Doomed");
+    assert!(ui.shows("Options for Doomed"), "the context menu opens");
+    ui.click("Delete");
+    assert_eq!(ui.writes.try_recv(), Ok(Write::DeleteSession("s2".into())));
+    // Removed from the list at once.
+    assert!(!ui.shows("Doomed"));
+    assert!(ui.shows("Keeper"));
+}
+
+#[test]
+fn the_options_button_also_opens_the_menu() {
+    let mut ui = Ui::connected(Destination::Chat);
+    ui.state
+        .sessions
+        .set(Rc::new(vec![session("s1", "Chat one")]));
+    ui.click("Options for Chat one");
+    assert!(ui.shows("Rename"));
+    assert!(ui.shows("Delete"));
+    // Opening the menu does not open the chat.
+    assert!(ui.commands.try_recv().is_err());
+}
+
+#[test]
+fn rename_commits_the_new_title() {
+    let mut ui = Ui::connected(Destination::Chat);
+    ui.state
+        .sessions
+        .set(Rc::new(vec![session("s1", "Old title")]));
+    ui.right_click("Old title");
+    ui.click("Rename");
+    ui.frame();
+    let field = crate::features::chat::session_list::rename_field("s1");
+    ui.scene.set_field_value(&field, "Fresh title");
+    ui.frame();
+    // on_text_submit fires on Enter; drive it by focusing and pressing Enter via the field commit.
+    ui.state.commit_rename("s1".into(), "Fresh title".into());
+    assert_eq!(
+        ui.writes.try_recv(),
+        Ok(Write::RenameSession {
+            id: "s1".into(),
+            title: "Fresh title".into()
+        })
+    );
+    assert!(ui.shows("Fresh title"));
+}
+
+#[test]
+fn deleting_the_open_chat_falls_back_to_a_new_chat() {
+    let mut ui = Ui::connected(Destination::Chat);
+    ui.state
+        .sessions
+        .set(Rc::new(vec![session("s1", "Open one")]));
+    ui.click("Open one");
+    let _ = ui.commands.try_recv();
+    ui.state.apply_event(Event::Opened {
+        stored_id: "s1".into(),
+        messages: vec![],
+    });
+    ui.state.delete_session("s1".into());
+    assert_eq!(ui.writes.try_recv(), Ok(Write::DeleteSession("s1".into())));
+    assert_eq!(ui.commands.try_recv(), Ok(Command::NewChat));
+    assert!(ui.state.chat.get().session.is_none());
 }
 
 // ── first launch ────────────────────────────────────────────────────────────────────────────

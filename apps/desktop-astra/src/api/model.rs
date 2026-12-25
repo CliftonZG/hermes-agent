@@ -19,6 +19,9 @@ pub struct SessionSummary {
     pub message_count: u32,
     /// Unix seconds of the last activity.
     pub last_active: Option<f64>,
+    /// Pinned to the top of the list.
+    #[serde(deserialize_with = "nullable")]
+    pub pinned: bool,
 }
 
 impl SessionSummary {

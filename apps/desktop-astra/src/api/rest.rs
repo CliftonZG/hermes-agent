@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::api::backend::Endpoint;
-use crate::api::client::{ApiClient, ApiError, Transport};
+use crate::api::client::{ApiClient, ApiError, Method, Transport};
 use crate::api::http::HttpTransport;
 use crate::api::model::{Job, LocalModelsStatus, ModelCatalog, SessionSummary};
 
@@ -31,6 +31,18 @@ pub enum Write {
         model: Option<String>,
         start: bool,
     },
+    /// Delete a conversation.
+    DeleteSession(String),
+    /// Rename a conversation.
+    RenameSession {
+        id: String,
+        title: String,
+    },
+    /// Pin or unpin a conversation in the list.
+    PinSession {
+        id: String,
+        pinned: bool,
+    },
 }
 
 impl Write {
@@ -45,6 +57,10 @@ impl Write {
             Write::Quickstart => "set up a local model",
             Write::Activate(_) => "activate the model",
             Write::SetEngine { .. } => "switch the engine",
+            Write::DeleteSession(_) => "delete the chat",
+            Write::RenameSession { .. } => "rename the chat",
+            Write::PinSession { pinned: true, .. } => "pin the chat",
+            Write::PinSession { pinned: false, .. } => "unpin the chat",
         }
     }
 
@@ -57,30 +73,42 @@ impl Write {
         }
     }
 
-    fn request(&self) -> (&'static str, Value) {
+    fn request(&self) -> (Method, String, Value) {
+        let post = |path: &str, body: Value| (Method::Post, path.to_owned(), body);
         match self {
-            Write::SetModel { provider, model } => (
+            Write::SetModel { provider, model } => post(
                 "/api/model/set",
                 json!({"scope": "main", "provider": provider, "model": model}),
             ),
-            Write::Server { start } => (
+            Write::Server { start } => post(
                 "/api/local-models/server",
                 json!({"action": if *start { "start" } else { "stop" }}),
             ),
-            Write::InstallRuntime => ("/api/local-models/runtime/install", json!({})),
-            Write::InstallEngine(engine) => (
+            Write::InstallRuntime => post("/api/local-models/runtime/install", json!({})),
+            Write::InstallEngine(engine) => post(
                 "/api/local-models/engine/install",
                 json!({"engine": engine}),
             ),
-            Write::Quickstart => ("/api/local-models/quickstart", json!({})),
-            Write::Activate(id) => ("/api/local-models/activate", json!({"model_id": id})),
+            Write::Quickstart => post("/api/local-models/quickstart", json!({})),
+            Write::Activate(id) => post("/api/local-models/activate", json!({"model_id": id})),
             Write::SetEngine {
                 engine,
                 model,
                 start,
-            } => (
+            } => post(
                 "/api/local-models/engine",
                 json!({"engine": engine, "model": model, "start": start}),
+            ),
+            Write::DeleteSession(id) => (Method::Delete, format!("/api/sessions/{id}"), json!({})),
+            Write::RenameSession { id, title } => (
+                Method::Patch,
+                format!("/api/sessions/{id}"),
+                json!({"title": title}),
+            ),
+            Write::PinSession { id, pinned } => (
+                Method::Patch,
+                format!("/api/sessions/{id}"),
+                json!({"pinned": pinned}),
             ),
         }
     }
@@ -176,10 +204,10 @@ pub fn spawn(
             wake();
             match writes.recv_timeout(Duration::from_secs(3)) {
                 Ok(write) => {
-                    let (path, body) = write.request();
-                    // `post` already fails on a transport error, a non-2xx status, or an
-                    // `ok:false` refusal — label whichever it is with the action.
-                    outcome = Some(write.outcome(client.post(path, &body)));
+                    let (method, path, body) = write.request();
+                    // `send` fails on a transport error, a non-2xx status, or an `ok:false`
+                    // refusal — label whichever it is with the action.
+                    outcome = Some(write.outcome(client.send(method, &path, &body)));
                     round = 0;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -195,20 +223,36 @@ mod tests {
 
     #[test]
     fn writes_use_the_backend_request_shapes() {
-        let (path, body) = Write::SetModel {
+        let (method, path, body) = Write::SetModel {
             provider: "p".into(),
             model: "m".into(),
         }
         .request();
+        assert_eq!(method, Method::Post);
         assert_eq!(path, "/api/model/set");
         assert_eq!(
             body,
             json!({"scope": "main", "provider": "p", "model": "m"})
         );
         assert_eq!(
-            Write::Server { start: false }.request().1,
+            Write::Server { start: false }.request().2,
             json!({"action": "stop"})
         );
+        let (method, path, _) = Write::DeleteSession("abc".into()).request();
+        assert_eq!(
+            (method, path.as_str()),
+            (Method::Delete, "/api/sessions/abc")
+        );
+        let (method, path, body) = Write::RenameSession {
+            id: "abc".into(),
+            title: "New name".into(),
+        }
+        .request();
+        assert_eq!(
+            (method, path.as_str()),
+            (Method::Patch, "/api/sessions/abc")
+        );
+        assert_eq!(body, json!({"title": "New name"}));
     }
 
     #[test]

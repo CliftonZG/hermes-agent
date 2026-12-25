@@ -54,6 +54,16 @@ pub struct RawResponse {
 pub trait Transport {
     fn get(&self, path: &str) -> Result<RawResponse, ApiError>;
     fn post(&self, path: &str, body: String) -> Result<RawResponse, ApiError>;
+    fn patch(&self, path: &str, body: String) -> Result<RawResponse, ApiError>;
+    fn delete(&self, path: &str) -> Result<RawResponse, ApiError>;
+}
+
+/// The HTTP method a [`Write`](crate::api::rest::Write) uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Post,
+    Patch,
+    Delete,
 }
 
 pub struct ApiClient<T: Transport> {
@@ -77,9 +87,15 @@ impl<T: Transport> ApiClient<T> {
         self.get("/api/local-models/jobs")
     }
 
-    /// POST and return the reply; `{"ok": false, "confirm_message": ..}` becomes an error.
-    pub fn post(&self, path: &str, body: &Value) -> Result<Value, ApiError> {
-        let reply: Value = decode(self.transport.post(path, body.to_string())?)?;
+    /// Send `body` to `path` with `method` and return the reply; an `{"ok": false}` body with a
+    /// reason becomes an error, like [`Self::post`].
+    pub fn send(&self, method: Method, path: &str, body: &Value) -> Result<Value, ApiError> {
+        let raw = match method {
+            Method::Post => self.transport.post(path, body.to_string())?,
+            Method::Patch => self.transport.patch(path, body.to_string())?,
+            Method::Delete => self.transport.delete(path)?,
+        };
+        let reply: Value = decode(raw)?;
         if reply.get("ok") == Some(&json!(false)) {
             let why = reply.get("confirm_message").and_then(Value::as_str);
             return Err(ApiError::Decode(
