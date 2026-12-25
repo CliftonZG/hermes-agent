@@ -57,12 +57,14 @@ pub fn loading_view(palette: Palette) -> impl View {
         .fill_max_size()
 }
 
-/// The pane for a loaded `status`. `on_action` fires when the primary action button is clicked.
+/// The pane for a loaded `status`. `on_action` fires for the primary action button;
+/// `on_select_engine` fires with an engine name when a different engine is chosen.
 #[must_use]
 pub fn status_view(
     status: LocalModelsStatus,
     palette: Palette,
     on_action: impl Fn(Action) + 'static,
+    on_select_engine: impl Fn(String) + 'static,
 ) -> impl View {
     VStack::new(16.0)
         .push(area_heading(
@@ -72,8 +74,85 @@ pub fn status_view(
         ))
         .push(readiness_pill(&status, palette))
         .push(detail_rows(&status, palette))
+        .push(engine_selector(&status, palette, on_select_engine))
         .push(primary_action(&status, palette, on_action))
         .fill_max_size()
+}
+
+/// The inference-engine selector: one selectable row per available engine, the active one marked
+/// `aria-selected`. Renders empty (zero-height) when the backend reports no engines (older
+/// backend or the pluggable-engine support is off). Consumes the Python engine registry's catalog.
+fn engine_selector(
+    status: &LocalModelsStatus,
+    palette: Palette,
+    on_select_engine: impl Fn(String) + 'static,
+) -> impl View {
+    use std::rc::Rc;
+    let on_select: Rc<dyn Fn(String)> = Rc::new(on_select_engine);
+    let mut col = VStack::new(6.0);
+    if status.available_engines.is_empty() {
+        return col; // nothing to choose; section collapses
+    }
+    col = col.push(
+        text("Inference engine")
+            .font_size(13.0)
+            .semibold()
+            .foreground(palette.text_muted),
+    );
+    for engine in &status.available_engines {
+        let active = status.engine.as_deref() == Some(engine.name.as_str());
+        col = col.push(engine_row(engine, active, palette, Rc::clone(&on_select)));
+    }
+    col
+}
+
+/// One engine row: display name + availability caption, selectable and clickable. Returns a
+/// `ViewNode` so the clickable and disabled branches (different modifier types) unify.
+fn engine_row(
+    engine: &crate::api::model::EngineInfo,
+    active: bool,
+    palette: Palette,
+    on_select: std::rc::Rc<dyn Fn(String)>,
+) -> astra::widgets::ViewNode {
+    use astra::widgets::View;
+    let fg = if active { palette.accent } else { palette.text };
+    let bg = if active {
+        palette.selected_bg
+    } else {
+        palette.surface_bg
+    };
+    let name = engine.name.clone();
+    let caption = if engine.available {
+        "installed"
+    } else {
+        "not installed"
+    };
+
+    let row = HStack::new(10.0)
+        .push(
+            text(engine.display_name())
+                .font_size(13.0)
+                .foreground(fg)
+                .fill_width(),
+        )
+        .push(text(caption).font_size(11.0).foreground(palette.text_muted))
+        .align_items(CrossAlign::Center)
+        .fill_width()
+        .pad_xy(12.0, 9.0)
+        .rounded(8.0)
+        .background(bg)
+        .selected(active)
+        .role(SemanticsRoleTag::ListItem)
+        .a11y_label(engine.display_name());
+
+    let mut next = 0;
+    // Only an installed, non-active engine is actionable; others render inert.
+    if engine.available && !active {
+        row.on_click(move || on_select(name.clone()))
+            .into_node(&mut next)
+    } else {
+        row.disabled(!engine.available).into_node(&mut next)
+    }
 }
 
 /// A colored pill summarizing runtime readiness (the `readiness_label` plus a tone color).
@@ -185,6 +264,26 @@ mod tests {
             server_base_url: running.then(|| "http://127.0.0.1:18434/v1".to_owned()),
             active_model_id: running.then(|| "hermes-4-llama".to_owned()),
             update_available: false,
+            engine: None,
+            available_engines: Vec::new(),
+        }
+    }
+
+    /// Status with a two-engine catalog (llamacpp active+installed, uzu not installed).
+    fn status_with_engines() -> LocalModelsStatus {
+        LocalModelsStatus {
+            engine: Some("llamacpp".into()),
+            available_engines: vec![
+                crate::api::model::EngineInfo {
+                    name: "llamacpp".into(),
+                    available: true,
+                },
+                crate::api::model::EngineInfo {
+                    name: "uzu".into(),
+                    available: false,
+                },
+            ],
+            ..status(true, true, true)
         }
     }
 
@@ -194,6 +293,7 @@ mod tests {
         let frame = s.render(status_view(
             status(true, false, false),
             Palette::dark(),
+            |_| {},
             |_| {},
         ));
         assert!(
@@ -212,6 +312,7 @@ mod tests {
             status(true, true, false),
             Palette::dark(),
             |_| {},
+            |_| {},
         ));
         assert!(frame
             .semantics
@@ -225,6 +326,7 @@ mod tests {
         let frame = s.render(status_view(
             status(true, true, true),
             Palette::dark(),
+            |_| {},
             |_| {},
         ));
         assert!(frame
@@ -245,10 +347,15 @@ mod tests {
         let sink = Rc::clone(&got);
         let mut s = scene();
         s.render_with(move || {
-            status_view(status(true, true, false), Palette::dark(), {
-                let sink = Rc::clone(&sink);
-                move |a| *sink.borrow_mut() = Some(a)
-            })
+            status_view(
+                status(true, true, false),
+                Palette::dark(),
+                {
+                    let sink = Rc::clone(&sink);
+                    move |a| *sink.borrow_mut() = Some(a)
+                },
+                |_| {},
+            )
         });
         assert!(s.click_label_action(Action::StartServer.label()));
         assert_eq!(*got.borrow(), Some(Action::StartServer));
@@ -259,10 +366,63 @@ mod tests {
         let mut st = status(true, true, false);
         st.update_available = true;
         let mut s = scene();
-        let frame = s.render(status_view(st, Palette::dark(), |_| {}));
+        let frame = s.render(status_view(st, Palette::dark(), |_| {}, |_| {}));
         assert!(frame
             .semantics
             .iter()
             .any(|n| n.label == Action::ApplyUpdate.label()));
+    }
+
+    #[test]
+    fn engine_selector_lists_engines_and_marks_the_active_one() {
+        let mut s = scene();
+        let frame = s.render(status_view(
+            status_with_engines(),
+            Palette::dark(),
+            |_| {},
+            |_| {},
+        ));
+        assert!(frame.semantics.iter().any(|n| n.label == "llama.cpp"));
+        assert!(frame.semantics.iter().any(|n| n.label == "Mirai Uzu"));
+        let active = frame.get_by_label("llama.cpp").expect("active engine node");
+        assert_eq!(active.state.selected, Some(true));
+    }
+
+    #[test]
+    fn selecting_an_installed_engine_reports_its_name() {
+        // Make uzu installed and llamacpp active; click uzu.
+        let mut st = status_with_engines();
+        st.available_engines[1].available = true;
+        let picked: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let sink = Rc::clone(&picked);
+        let mut s = scene();
+        s.render_with(move || {
+            let sink = Rc::clone(&sink);
+            status_view(
+                st.clone(),
+                Palette::dark(),
+                |_| {},
+                move |name| *sink.borrow_mut() = Some(name),
+            )
+        });
+        assert!(s.click_label_action("Mirai Uzu"));
+        assert_eq!(picked.borrow().as_deref(), Some("uzu"));
+    }
+
+    #[test]
+    fn engine_selector_is_absent_without_a_catalog() {
+        let mut s = scene();
+        // status() has no engines → no engine rows.
+        let frame = s.render(status_view(
+            status(true, true, true),
+            Palette::dark(),
+            |_| {},
+            |_| {},
+        ));
+        assert!(!frame.semantics.iter().any(|n| n.label == "llama.cpp"));
+        assert!(!frame
+            .semantics
+            .iter()
+            .any(|n| n.label == "Inference engine"));
     }
 }

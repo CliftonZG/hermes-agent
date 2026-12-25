@@ -106,6 +106,16 @@ missing, what was added, the test that proves it.
    (`request_set_field_value`). Unblocked the chat Send button and composer auto-clear. Tests in
    `callbacks.rs` and `test_scene.rs`.
 
+## Pluggable inference engines
+
+The Python engine refactor (`hermes_cli/local_runtime/engines/` — `EngineStrategy` + registry +
+llamacpp) was cherry-picked onto this branch so the backend capability and its desktop UI live
+together. The Local Models pane surfaces it: `LocalModelsStatus` gained `engine` (active) and
+`available_engines` (catalog) fields, and the pane renders an **engine selector** — one
+`aria-selected` row per engine, installed/active-aware, selecting switches the active engine
+(optimistic; the backend set-engine POST lands with the other local-models writes). Older backends
+that don't report engines parse fine and the selector collapses.
+
 ## Session summary (autonomous run)
 
 Nine increments on `feat/desktop-astra` (63 tests) + six astra-ui gap fixes on

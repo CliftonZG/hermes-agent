@@ -254,11 +254,24 @@ fn local_models_content(state: AppState, palette: Palette) -> astra::widgets::Vi
     use astra::widgets::View;
     let mut next = 0;
     match state.local_models.get() {
-        Some(status) => features::local_models::status_view(status, palette, move |action| {
-            apply_local_models_action(state, action);
-        })
+        Some(status) => features::local_models::status_view(
+            status,
+            palette,
+            move |action| apply_local_models_action(state, action),
+            move |engine_name| select_local_engine(state, engine_name),
+        )
         .into_node(&mut next),
         None => features::local_models::loading_view(palette).into_node(&mut next),
+    }
+}
+
+/// Switch the active local inference engine. Optimistically updates the status signal's `engine`
+/// field so the selection reflects immediately; the backend mutation (a POST to set the engine)
+/// lands with the other local-models write endpoints. UI thread only.
+fn select_local_engine(state: AppState, engine_name: String) {
+    if let Some(mut status) = state.local_models.get() {
+        status.engine = Some(engine_name);
+        state.local_models.set(Some(status));
     }
 }
 
@@ -352,6 +365,8 @@ mod tests {
             server_base_url: None,
             active_model_id: None,
             update_available: false,
+            engine: None,
+            available_engines: Vec::new(),
         }));
         let frame = s.render_with(move || root_view(state));
         assert!(
@@ -360,6 +375,42 @@ mod tests {
                 .iter()
                 .any(|n| n.label == features::local_models::Action::StartServer.label()),
             "loaded, stopped runtime should offer Start"
+        );
+    }
+
+    #[test]
+    fn selecting_an_engine_in_the_pane_updates_the_active_engine() {
+        use crate::api::model::EngineInfo;
+        let state = AppState::new();
+        state.destination.set(Destination::LocalModels);
+        state.local_models.set(Some(LocalModelsStatus {
+            enabled: true,
+            tag: "b4242".into(),
+            runtime_installed: true,
+            runtime_backend: Some("cuda".into()),
+            server_running: true,
+            server_base_url: None,
+            active_model_id: None,
+            update_available: false,
+            engine: Some("llamacpp".into()),
+            available_engines: vec![
+                EngineInfo {
+                    name: "llamacpp".into(),
+                    available: true,
+                },
+                EngineInfo {
+                    name: "uzu".into(),
+                    available: true,
+                },
+            ],
+        }));
+        let mut s = scene();
+        s.render_with(move || root_view(state));
+        assert!(s.click_label_action("Mirai Uzu"));
+        assert_eq!(
+            state.local_models.get().expect("status").engine.as_deref(),
+            Some("uzu"),
+            "selecting Mirai Uzu should switch the active engine"
         );
     }
 
@@ -376,6 +427,8 @@ mod tests {
             server_base_url: None,
             active_model_id: None,
             update_available: false,
+            engine: None,
+            available_engines: Vec::new(),
         }));
         let mut s = scene();
         s.render_with(move || root_view(state));

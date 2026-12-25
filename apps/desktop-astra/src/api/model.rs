@@ -63,6 +63,36 @@ pub struct LocalModelsStatus {
     pub active_model_id: Option<String>,
     #[serde(default)]
     pub update_available: bool,
+    /// The inference engine the managed runtime is using (`llamacpp`, `uzu`, …). `None` on a
+    /// backend that predates the pluggable-engine support. Mirrors the `engine` config field the
+    /// `hermes_cli/local_runtime/engines` registry resolves.
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// Engines this backend can run, for the pane's engine selector. Empty on an older backend.
+    #[serde(default)]
+    pub available_engines: Vec<EngineInfo>,
+}
+
+/// One selectable inference engine reported by the backend's engine registry.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct EngineInfo {
+    /// Canonical engine name (`llamacpp`, `uzu`, …) — the id used for selection.
+    pub name: String,
+    /// Whether this engine is installed/available to run on this machine.
+    #[serde(default)]
+    pub available: bool,
+}
+
+impl EngineInfo {
+    /// A human-facing label for the engine name (title-cased, known names spelled out).
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        match self.name.as_str() {
+            "llamacpp" => "llama.cpp".to_owned(),
+            "uzu" => "Mirai Uzu".to_owned(),
+            other => other.to_owned(),
+        }
+    }
 }
 
 impl LocalModelsStatus {
@@ -305,6 +335,8 @@ mod tests {
             server_base_url: None,
             active_model_id: None,
             update_available: false,
+            engine: None,
+            available_engines: Vec::new(),
         };
         assert_eq!(s.readiness_label(), "Disabled");
         s.enabled = true;
@@ -313,5 +345,30 @@ mod tests {
         assert_eq!(s.readiness_label(), "Stopped");
         s.server_running = true;
         assert_eq!(s.readiness_label(), "Running");
+    }
+
+    #[test]
+    fn engine_fields_parse_and_default_on_older_backends() {
+        // New backend: reports active engine + a catalog.
+        let json = r#"{
+            "enabled": true, "runtime_installed": true, "server_running": true,
+            "engine": "llamacpp",
+            "available_engines": [
+                {"name": "llamacpp", "available": true},
+                {"name": "uzu", "available": false}
+            ]
+        }"#;
+        let s: LocalModelsStatus = serde_json::from_str(json).expect("parses");
+        assert_eq!(s.engine.as_deref(), Some("llamacpp"));
+        assert_eq!(s.available_engines.len(), 2);
+        assert_eq!(s.available_engines[0].display_name(), "llama.cpp");
+        assert_eq!(s.available_engines[1].display_name(), "Mirai Uzu");
+        assert!(!s.available_engines[1].available);
+
+        // Older backend: no engine fields → defaults, still parses.
+        let old = r#"{"enabled": true, "runtime_installed": true, "server_running": true}"#;
+        let s: LocalModelsStatus = serde_json::from_str(old).expect("older parses");
+        assert_eq!(s.engine, None);
+        assert!(s.available_engines.is_empty());
     }
 }
