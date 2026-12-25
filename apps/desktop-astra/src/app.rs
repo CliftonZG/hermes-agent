@@ -7,12 +7,20 @@
 use astra::prelude::*;
 use astra::reactive::CxSignal;
 
+use std::rc::Rc;
+
 use crate::api::model::LocalModelsStatus;
 use crate::features;
+use crate::features::chat::message::{ChatMessage, Role};
 use crate::features::local_models::Action as LocalModelsAction;
 use crate::shell::nav::Destination;
 use crate::shell::shell;
 use crate::theme::{Mode, Palette};
+
+/// Logical size of the content region the chat view lays out within. The live app will derive this
+/// from the window; fixed for now until window-size plumbing lands.
+const CONTENT_W: f32 = 940.0;
+const CONTENT_H: f32 = 700.0;
 
 /// Reactive application state shared across frames. `CxSignal` is a `Copy` handle into the current
 /// reactive runtime, so `AppState` is cheap to copy into build closures.
@@ -25,16 +33,20 @@ pub struct AppState {
     pub destination: CxSignal<Destination>,
     pub mode: CxSignal<Mode>,
     pub local_models: CxSignal<Option<LocalModelsStatus>>,
+    /// The active conversation transcript. `Rc<[..]>` so the `Copy` signal holds a cheap,
+    /// cloneable snapshot rather than owning a growable Vec behind the handle.
+    pub messages: CxSignal<Rc<Vec<ChatMessage>>>,
 }
 
 impl AppState {
-    /// Initial state: Chat selected, dark mode, no data loaded yet.
+    /// Initial state: Chat selected, dark mode, no data loaded, empty transcript.
     #[must_use]
     pub fn new() -> Self {
         Self {
             destination: signal(Destination::Chat),
             mode: signal(Mode::Dark),
             local_models: signal(None),
+            messages: signal(Rc::new(Vec::new())),
         }
     }
 }
@@ -67,9 +79,35 @@ fn content_for(state: AppState, dest: Destination, palette: Palette) -> astra::w
     use astra::widgets::View;
     let mut next = 0;
     match dest {
+        Destination::Chat => chat_content(state, palette).into_node(&mut next),
         Destination::LocalModels => local_models_content(state, palette).into_node(&mut next),
         other => features::view_for(other, palette),
     }
+}
+
+/// Chat pane bound to the transcript signal. Submitting a message appends it to the transcript
+/// (and, for now, a canned assistant reply so the conversation visibly advances) until the live
+/// prompt/stream protocol lands. Clearing the composer input after send awaits a framework hook to
+/// write a field from a submit handler.
+fn chat_content(state: AppState, palette: Palette) -> astra::widgets::ViewNode {
+    use astra::widgets::View;
+    let mut next = 0;
+    let messages = state.messages.get();
+    let msgs = state.messages;
+    features::chat::conversation_view(&messages, CONTENT_W, CONTENT_H, palette, move |text| {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut updated: Vec<ChatMessage> = (*msgs.get()).clone();
+        updated.push(ChatMessage::new(Role::User, trimmed));
+        updated.push(ChatMessage::new(
+            Role::Assistant,
+            "(the assistant reply will stream here once the prompt protocol is wired)",
+        ));
+        msgs.set(Rc::new(updated));
+    })
+    .into_node(&mut next)
 }
 
 /// Local Models pane bound to the status signal: its loaded view when status is present (actions
@@ -222,6 +260,59 @@ mod tests {
                 .iter()
                 .any(|n| n.label == features::local_models::Action::StopServer.label()),
             "a running runtime should offer Stop"
+        );
+    }
+
+    #[test]
+    fn submitting_in_the_composer_appends_the_message_to_the_transcript() {
+        let state = AppState::new(); // starts on Chat
+        let mut s = scene();
+        s.render_with(move || root_view(state));
+
+        // Type into the composer and press Enter.
+        assert!(s.focus_field(crate::features::chat::composer::COMPOSER_FIELD_ID));
+        s.set_field_value(
+            crate::features::chat::composer::COMPOSER_FIELD_ID,
+            "what time is it?",
+        );
+        let outcome = s.dispatch(astra::prelude::UiEvent::KeyDown {
+            key: "Enter".into(),
+            mods: astra::events::KeyMods::default(),
+        });
+        assert!(outcome.handled);
+
+        // The transcript now holds the user message (and the placeholder assistant reply).
+        let msgs = state.messages.get();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, Role::User);
+        assert_eq!(msgs[0].text, "what time is it?");
+        assert_eq!(msgs[1].role, Role::Assistant);
+
+        // And a re-render shows the user's bubble.
+        let frame = s.render_with(move || root_view(state));
+        assert!(
+            frame
+                .semantics
+                .iter()
+                .any(|n| n.label == "You: what time is it?"),
+            "the submitted message should appear in the transcript"
+        );
+    }
+
+    #[test]
+    fn empty_submissions_are_ignored() {
+        let state = AppState::new();
+        let mut s = scene();
+        s.render_with(move || root_view(state));
+        s.focus_field(crate::features::chat::composer::COMPOSER_FIELD_ID);
+        s.set_field_value(crate::features::chat::composer::COMPOSER_FIELD_ID, "   ");
+        s.dispatch(astra::prelude::UiEvent::KeyDown {
+            key: "Enter".into(),
+            mods: astra::events::KeyMods::default(),
+        });
+        assert!(
+            state.messages.get().is_empty(),
+            "whitespace-only submit adds nothing"
         );
     }
 

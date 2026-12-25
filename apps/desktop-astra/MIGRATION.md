@@ -71,11 +71,27 @@ hit targets exist, what actions fire).
 Filled on the astra-ui `feat/hermes-desktop-gaps` branch as discovered. Each entry: what was
 missing, what was added, the test that proves it.
 
-1. **No distinct `aria-selected` semantics** (astra-ui `7890666`). The `.selected()` modifier
-   was folded into `SemanticsState.checked`, so a selected tab / nav row / list item announced as
-   "checked" instead of "selected". Added `SemanticsState.selected: Option<bool>` and routed
-   `.selected()` to it. Needed for the nav rail and the Tab/TabList widgets. Test:
-   `selected_and_checked_are_distinct_states` in `crates/astra/tests/accessible_commands.rs`.
+1. **No distinct `aria-selected` semantics** (astra-ui `7890666`, dock tests `2010fc9`). The
+   `.selected()` modifier was folded into `SemanticsState.checked`, so a selected tab / nav row /
+   list item announced as "checked" instead of "selected". Added `SemanticsState.selected:
+   Option<bool>` and routed `.selected()` to it. Needed for the nav rail and the Tab/TabList
+   widgets. Test: `selected_and_checked_are_distinct_states` in `accessible_commands.rs`.
+2. **No view type-erasure for routers** (astra-ui `4316767`). A `match`/router yielding different
+   widget types per arm couldn't return `impl View`. Added `impl View for ViewNode` (renumbers its
+   id subtree), so returning a `ViewNode` erases heterogeneous arms. Used by the shell content
+   dispatch (`features::view_for`). Tests in `widgets/src/core/view.rs`.
+3. **Harness couldn't run `on_click` closures** (astra-ui `794e634`). `TestScene` reported a
+   click's action id but never invoked the registered closure, so closure-driven UIs weren't
+   testable. Added `click_label_action` / `click_action_handler` / `invoke_action`. Test:
+   `click_label_action_runs_the_on_click_closure`.
+4. **No way to read submitted text input** (astra-ui `986c6f0`). Text input lived only in the app
+   field registry with no change/submit callback, so a form or composer couldn't act on typed
+   input through `run_app`. Added an `on_text_submit(FnMut(String))` modifier (Enter on a
+   single-line field dispatches the current text, mirroring `on_slider_change`) plus `TestScene`
+   field accessors (`field_value` / `set_field_value` / `focus_field`). Tests:
+   `single_line_field_submits_its_text_on_enter`, `text_handler_registers_invokes_with_value_and_clears`.
+   _Remaining:_ reading/writing a field from a click or arbitrary handler (needed for a Send button
+   and composer auto-clear) is still missing — the next gap.
 
 ## Status
 
@@ -94,5 +110,12 @@ missing, what was added, the test that proves it.
   (Install/Start/Stop/Apply update). Wired into the app via a `local_models` status signal
   (loading → loaded); actions apply optimistic local transitions until the mutating API endpoints
   land. 7 pane tests + 2 app wiring tests.
+- [x] **Chat area** — message model (role/text/timestamp), scrollable transcript of role-styled
+  bubbles (user trailing, others leading; each bubble a11y-labeled `"<role>: <text>"`), and an
+  Enter-to-send composer bound to a `messages` signal. Submitting appends the user message plus a
+  placeholder assistant reply (real streaming awaits the prompt protocol). 8 chat tests + 2 app
+  wiring tests. Known limits, both blocked on one remaining framework hook (reading/writing a field
+  from a non-`on_text_submit` context): no Send *button* yet, and the composer isn't auto-cleared
+  after send — Enter-to-send is the working path.
 - [ ] Live fetch loop — drive panes from a real `ApiClient` (HTTP transport + refresh tick)
-- [ ] Chat area (transcript, composer, session list) — the core screen
+- [ ] Session list (conversation sidebar) + real prompt/stream protocol
