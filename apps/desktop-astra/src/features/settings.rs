@@ -103,6 +103,52 @@ mod tests {
     }
 
     #[test]
+    fn toggling_keeps_the_label_full_contrast_across_reconciles() {
+        use astra::render::DrawCommand;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        // Mirror the live toggle path: a mode signal drives the palette AND the applied theme, and
+        // the switch toggles the signal. Then reconcile (not remount) and assert the label color
+        // tracks the new theme instead of going stale (the "label turns gray on toggle" report).
+        let dark = Rc::new(Cell::new(true));
+        let d = Rc::clone(&dark);
+        let mut s = TestScene::new(Constraints {
+            max_width: 700.,
+            max_height: 200.,
+        });
+
+        let build = move || {
+            let mode = if d.get() { Mode::Dark } else { Mode::Light };
+            let palette = mode.palette();
+            let d2 = Rc::clone(&d);
+            settings_view(mode, palette, move || d2.set(!d2.get()))
+        };
+
+        // Frame 1: dark. Apply the dark theme as the live app does before building.
+        s.host.set_theme(Palette::dark().to_tokens());
+        s.render_with(build.clone());
+
+        // Toggle via the switch (flips the signal to light).
+        assert!(s.click_label_action("Dark theme"));
+
+        // Frame 2: the live app applies the now-current mode's theme, then rebuilds.
+        s.host.set_theme(Palette::light().to_tokens());
+        let frame = s.render_with(build);
+
+        let label = frame.display_list.commands.iter().find_map(|c| match c {
+            DrawCommand::AlignedTextRun { text, color, .. } if text == "Dark theme" => Some(*color),
+            _ => None,
+        });
+        let label = label.expect("label should paint");
+        let expected = Palette::light().text;
+        assert!(
+            (label.r - expected[0]).abs() < 0.02 && (label.g - expected[1]).abs() < 0.02,
+            "after toggling, the label color {label:?} should match the light theme text {expected:?}, not a stale value"
+        );
+    }
+
+    #[test]
     fn the_theme_switch_actually_paints() {
         // Regression: the switch was present in the semantics tree but collapsed to zero size, so
         // it painted nothing (caught only by eye on a real GPU frame). Assert the rendered frame
