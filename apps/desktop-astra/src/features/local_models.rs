@@ -409,7 +409,8 @@ pub fn view(state: AppState, frame: (f32, f32), th: Theme) -> impl View {
         th,
     ));
     if let Some(notice) = state.notice.get() {
-        page = page.push(banner(notice, Tone::Bad, column, th));
+        let tone = if notice.ok { Tone::Good } else { Tone::Bad };
+        page = page.push(banner(notice.text, tone, column, th));
     }
     if let Some(status) = state.local.get() {
         if status.restart_pending() {

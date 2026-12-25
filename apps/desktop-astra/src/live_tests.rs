@@ -129,6 +129,31 @@ fn chats_with_a_real_backend_and_reopens_the_conversation() {
     process.stop();
 }
 
+/// A backend that dies is relaunched on its own, so the app recovers instead of sitting on a dead
+/// port. Kills the child mid-session and waits for a fresh connection and live status.
+#[test]
+#[ignore = "needs a real backend"]
+fn a_dead_backend_is_relaunched() {
+    let (mut live, process) = launch();
+    live.until("the first connection", |s| {
+        s.chat.get().connection == Connection::Up
+    });
+    live.until("local status", |s| s.local.get().is_some());
+
+    process.kill_in_place();
+    // The next reads fail, so a failure notice appears…
+    live.until("a connection failure is surfaced", |s| {
+        matches!(s.chat.get().connection, Connection::Down(_))
+            || s.notice.get().is_some_and(|n| !n.ok)
+    });
+    // …then the socket thread relaunches the backend and reconnects.
+    live.until("the backend is back", |s| {
+        s.chat.get().connection == Connection::Up && s.local.get().is_some()
+    });
+    assert!(process.is_running(), "a fresh backend should be running");
+    process.stop();
+}
+
 /// Switch the managed runtime to mirai uzu from the Local Models pane, then chat through it.
 /// Needs `HERMES_MIRAI_BIN` pointing at a `mirai` (the real one on Apple Silicon, or
 /// `tests/hermes_cli/fake_mirai.py` behind a Python shebang elsewhere).

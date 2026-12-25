@@ -28,7 +28,7 @@ pub fn spawn(
             wake();
         };
         // Setup failures wait for a retry from the setup screen instead of ending the thread.
-        let target = loop {
+        let mut target = loop {
             match connect_or_launch(&process, &|line| emit(Event::Setup(line))) {
                 Ok(target) => break target,
                 Err(message) => {
@@ -55,6 +55,23 @@ pub fn spawn(
                     }
                 }
                 Err(message) => emit(Event::Disconnected(message)),
+            }
+            // A backend this app started that has since exited is relaunched, so Start server and
+            // the rest work again instead of hitting a dead port forever. A fresh launch gets a
+            // new port and token, which the REST thread picks up from the endpoint channel.
+            if !process.is_running() {
+                emit(Event::Setup(
+                    "The local backend stopped. Restarting it…".into(),
+                ));
+                match connect_or_launch(&process, &|line| emit(Event::Setup(line))) {
+                    Ok(fresh) => {
+                        target = fresh.clone();
+                        protocol = Protocol::default();
+                        let _ = endpoint.send(fresh);
+                        continue;
+                    }
+                    Err(message) => emit(Event::Disconnected(message)),
+                }
             }
             std::thread::sleep(Duration::from_secs(2));
         }

@@ -25,6 +25,33 @@ impl BackendProcess {
             let _ = child.wait();
         }
     }
+
+    /// Test-only: kill the child in place (as if it crashed) without clearing the handle, so the
+    /// socket thread sees a dead process and relaunches it.
+    #[cfg(test)]
+    pub fn kill_in_place(&self) {
+        if let Ok(mut slot) = self.0.lock() {
+            if let Some(child) = slot.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// Whether the `hermes serve` this app started is still alive. `true` when the app attached to
+    /// an external backend (`HERMES_API`) and started no child of its own — that one is not ours
+    /// to monitor or restart.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        let mut slot = match self.0.lock() {
+            Ok(slot) => slot,
+            Err(_) => return true,
+        };
+        match slot.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => true,
+        }
+    }
 }
 
 /// The port from the backend's `HERMES_BACKEND_READY port=N` line.

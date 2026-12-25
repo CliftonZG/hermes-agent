@@ -16,7 +16,10 @@ That is the only command. On first launch the app sets itself up and shows its p
    `~/.hermes/desktop/bin`. This happens once.
 3. It runs `hermes serve` on a free port and stops it on exit.
 
-If a step fails, the setup screen says why and offers **Try again**. To attach to a running
+If a step fails, the setup screen says why and offers **Try again**. If the backend it started
+later exits, the app relaunches it on its own. Every action (start/stop, install, switch engine,
+quickstart) reports its outcome in a banner — a confirmation on success, a plain reason on
+failure (a refused connection reads as "the backend isn't running"). To attach to a running
 backend instead, set `HERMES_API=host:port` and `HERMES_API_KEY`.
 
 ## Local models without a terminal
@@ -59,6 +62,7 @@ messaging, tray, deep links, updater.
 ```sh
 cargo test first_launch -- --ignored --nocapture        # installs Hermes into the checkout
 cargo test chats_with_a_real -- --ignored --nocapture    # chat with the configured model
+cargo test a_dead_backend_is_relaunched -- --ignored      # kill the backend; the app recovers
 HERMES_MIRAI_BIN=/path/to/mirai cargo test switches_to_uzu -- --ignored --nocapture
 cargo test screenshots -- --ignored                      # renders screenshots/*.png on the CPU
 ```

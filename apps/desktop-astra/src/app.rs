@@ -13,7 +13,7 @@ use astra::widgets::{request_scroll_offset, View, ViewNode};
 
 use crate::api::gateway::{Command, Event};
 use crate::api::model::{Job, LocalModelsStatus, ModelCatalog, SessionSummary};
-use crate::api::rest::{Snapshot, Write};
+use crate::api::rest::{Notice, Snapshot, Write};
 use crate::design::{self, DesignSystem, Mode, Prefs, Theme};
 use crate::features;
 use crate::features::chat::{ChatState, Connection, Message};
@@ -119,8 +119,8 @@ pub struct AppState {
     pub catalog: CxSignal<Rc<ModelCatalog>>,
     pub local: CxSignal<Option<Rc<LocalModelsStatus>>>,
     pub jobs: CxSignal<Rc<Vec<Job>>>,
-    /// The last REST failure, shown until the next successful refresh.
-    pub notice: CxSignal<Option<String>>,
+    /// The last action outcome or read failure, shown until the next refresh.
+    pub notice: CxSignal<Option<Notice>>,
     /// The local server was started once on launch for a local default model.
     warmed: CxSignal<bool>,
     /// The engine the user just picked, shown as selected until a snapshot confirms it. Keeps the

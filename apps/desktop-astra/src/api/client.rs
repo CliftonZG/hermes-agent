@@ -12,6 +12,24 @@ pub enum ApiError {
     Decode(String),
 }
 
+impl ApiError {
+    /// A short message for the UI. A refused connection means the backend isn't up, so say that
+    /// in plain terms instead of a raw socket error.
+    #[must_use]
+    pub fn friendly(&self) -> String {
+        match self {
+            ApiError::Transport(m)
+                if m.contains("Connection refused") || m.contains("os error 61") =>
+            {
+                "the Hermes backend isn't running. It may still be starting — try again in a \
+                 moment."
+                    .to_owned()
+            }
+            other => other.to_string(),
+        }
+    }
+}
+
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
