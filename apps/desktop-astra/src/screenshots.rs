@@ -201,6 +201,7 @@ fn screenshots() {
         context: "cargo build".into(),
         result: "error[E0432]: unresolved import `crate::theme`\n  --> src/screenshots.rs:20:12\nerror: could not compile `hermes-desktop-astra`".into(),
         error: Some(true),
+            args: String::new(),
     }));
     state.apply_event(Event::Delta(
         "The theme module moved. I'll fix the import.".into(),
@@ -209,9 +210,11 @@ fn screenshots() {
         id: "b".into(),
         name: "edit_file".into(),
         context: "src/screenshots.rs".into(),
-        result: "Applied 1 change".into(),
+        result: "Applied 1 change to src/screenshots.rs".into(),
         error: Some(false),
+        args: "{\n  \"path\": \"src/screenshots.rs\",\n  \"find\": \"use crate::theme::Mode;\",\n  \"replace\": \"use crate::design::Mode;\"\n}".into(),
     }));
+    crate::features::chat::tool_card::expand_for_screenshot("b");
     state.apply_event(Event::ToolStart(ToolCall {
         id: "c".into(),
         name: "bash".into(),

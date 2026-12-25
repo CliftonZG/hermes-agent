@@ -217,6 +217,7 @@ fn tool_calls_render_as_cards_in_the_transcript() {
         context: "cargo build".into(),
         result: "Compiling\nFinished".into(),
         error: Some(false),
+        args: String::new(),
     }));
     // The same card is now complete and carries its result.
     assert!(ui.shows("Bash cargo build: Compiling"));
@@ -227,8 +228,40 @@ fn tool_calls_render_as_cards_in_the_transcript() {
         context: "rust async".into(),
         result: "network error".into(),
         error: Some(true),
+        args: String::new(),
     }));
     assert!(ui.shows("Web search rust async: failed — network error"));
+}
+
+#[test]
+fn a_tool_card_with_args_or_long_output_expands() {
+    use crate::api::gateway::ToolCall;
+    let long: String = (0..30).map(|i| format!("line {i}\n")).collect();
+    let mut ui = Ui::connected(Destination::Chat);
+    ui.state.send("read it");
+    ui.state.apply_event(Event::ReplyStarted);
+    ui.state.apply_event(Event::ToolComplete(ToolCall {
+        id: "t1".into(),
+        name: "read_file".into(),
+        context: "src/main.rs".into(),
+        result: long,
+        error: Some(false),
+        args: "{\n  \"path\": \"src/main.rs\"\n}".into(),
+    }));
+    // Collapsed: the card offers to show details and peeks the output.
+    assert!(ui.shows("Show details"));
+    assert!(ui.shows("more lines — click to expand"));
+    // Expand it.
+    ui.click("Show details");
+    assert!(ui.shows("Hide details"));
+    assert!(ui.shows("Arguments"), "args appear when expanded");
+    assert!(
+        !ui.shows("more lines — click to expand"),
+        "the full output replaces the peek"
+    );
+    // Collapse again.
+    ui.click("Hide details");
+    assert!(ui.shows("Show details"));
 }
 
 #[test]

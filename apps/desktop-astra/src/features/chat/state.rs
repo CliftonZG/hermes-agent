@@ -221,6 +221,7 @@ mod tests {
             context: "ls".into(),
             result: "a\nb".into(),
             error: Some(false),
+            args: String::new(),
         }));
         chat.apply(Event::ReplyDone {
             text: String::new(),

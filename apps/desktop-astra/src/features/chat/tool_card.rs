@@ -2,12 +2,59 @@
 //! pulsing dot; when done it shows a check or a failure mark and the (bounded) result, which the
 //! person can expand. Matches the Electron app's tool rows.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+
 use astra::prelude::*;
 
 use crate::api::gateway::ToolCall;
 use crate::design::Theme;
 use crate::features::chat::anim;
 use crate::ui::{node, rgba};
+
+thread_local! {
+    /// Tool-call ids whose card is expanded (args + full output). Persists across frames, since
+    /// the transcript is rebuilt each frame from state.
+    static EXPANDED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+fn is_expanded(id: &str) -> bool {
+    EXPANDED.with(|e| e.borrow().contains(id))
+}
+
+/// Expand a card by id, for the screenshot harness (and tests).
+pub fn expand_for_screenshot(id: &str) {
+    EXPANDED.with(|e| {
+        e.borrow_mut().insert(id.to_owned());
+    });
+}
+
+fn toggle(id: &str) {
+    EXPANDED.with(|e| {
+        let mut set = e.borrow_mut();
+        if !set.remove(id) {
+            set.insert(id.to_owned());
+        }
+    });
+}
+
+/// Lines shown before a result is truncated in the collapsed view.
+const PEEK_LINES: usize = 12;
+
+/// A mono text block (args or output), tinted for failures.
+fn mono_block(body: String, danger: bool, width: f32, th: Theme) -> impl View {
+    text(body)
+        .font_size(th.t.meta + 0.5)
+        .mono()
+        .line_height(1.5)
+        .foreground(rgba(if danger {
+            th.c.danger_text
+        } else {
+            th.c.text_secondary
+        }))
+        .wrap(true)
+        .max_size(width - 56.0, 100_000.0)
+}
 
 /// An icon for a tool, by name. Unknown tools get a generic one.
 fn glyph(name: &str) -> &'static str {
@@ -66,8 +113,10 @@ fn status(call: &ToolCall, th: Theme) -> astra::widgets::ViewNode {
     node(icon(g, 14.0).foreground(rgba(ink)))
 }
 
-/// The card for `call`. Running: header only. Done: header plus the result in a mono block
-/// (failures tinted). The result is shown trimmed; the backend already bounds its length.
+/// The card for `call`. The header (icon, name, context, status) is always shown and, when there
+/// is more to see (args or output), toggles an expanded view: the full arguments and the full
+/// result. Collapsed, a finished call shows a short peek of its output; expanding reveals the rest.
+/// Running cards show only the header.
 #[must_use]
 pub fn card(call: &ToolCall, width: f32, th: Theme) -> impl View {
     let failed = call.error == Some(true);
@@ -75,6 +124,28 @@ pub fn card(call: &ToolCall, width: f32, th: Theme) -> impl View {
         th.c.danger_text
     } else {
         th.c.text_tertiary
+    };
+    let result = call.result.trim();
+    let has_args = !call.args.trim().is_empty();
+    let overflow_lines = result.lines().count().saturating_sub(PEEK_LINES);
+    // There is more to reveal when there are args, or the output is longer than the peek.
+    let expandable = !call.running() && (has_args || overflow_lines > 0);
+    let expanded = expandable && is_expanded(&call.id);
+
+    let chevron: astra::widgets::ViewNode = if expandable {
+        node(
+            icon(
+                if expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                14.0,
+            )
+            .foreground(rgba(th.c.text_tertiary)),
+        )
+    } else {
+        node(spacer())
     };
     let header = HStack::new(10.0)
         .push(icon(glyph(&call.name), 15.0).foreground(rgba(accent)))
@@ -91,39 +162,71 @@ pub fn card(call: &ToolCall, width: f32, th: Theme) -> impl View {
                 .foreground(rgba(th.c.text_tertiary))
                 .max_lines(1)
                 .ellipsis()
-                .max_size(width - 220.0, 20.0),
+                .max_size(width - 240.0, 20.0),
         )
         .push(spacer())
+        .push(chevron)
         .push(status(call, th))
         .align_items(CrossAlign::Center)
         .width(width - 28.0);
 
-    let mut column = VStack::new(10.0).push(header);
-    let result = call.result.trim();
-    if !call.running() && !result.is_empty() {
-        let shown: String = result.lines().take(12).collect::<Vec<_>>().join("\n");
-        let more = result.lines().count().saturating_sub(12);
-        let body = if more > 0 {
-            format!(
-                "{shown}\n… {more} more line{}",
-                if more == 1 { "" } else { "s" }
-            )
-        } else {
-            shown
-        };
-        column = column.push(
-            text(body)
-                .font_size(th.t.meta + 0.5)
-                .mono()
-                .line_height(1.5)
-                .foreground(rgba(if failed {
-                    th.c.danger_text
+    // The whole header toggles expansion (when there is anything to expand).
+    let header: astra::widgets::ViewNode = if expandable {
+        let id = call.id.clone();
+        node(
+            header
+                .role(SemanticsRoleTag::Button)
+                .a11y_label(if expanded {
+                    "Hide details"
                 } else {
-                    th.c.text_secondary
-                }))
-                .wrap(true)
-                .max_size(width - 56.0, 100_000.0),
-        );
+                    "Show details"
+                })
+                .on_click(move || toggle(&id)),
+        )
+    } else {
+        node(header)
+    };
+
+    let mut column = VStack::new(10.0).push(header);
+
+    if expanded && has_args {
+        column = column
+            .push(
+                text("Arguments")
+                    .font_size(th.t.micro)
+                    .medium()
+                    .foreground(rgba(th.c.text_quaternary)),
+            )
+            .push(mono_block(call.args.clone(), false, width, th));
+    }
+
+    if !call.running() && !result.is_empty() {
+        if expanded && has_args {
+            column = column.push(
+                text("Output")
+                    .font_size(th.t.micro)
+                    .medium()
+                    .foreground(rgba(th.c.text_quaternary)),
+            );
+        }
+        let body = if expanded {
+            result.to_owned()
+        } else {
+            let shown: String = result
+                .lines()
+                .take(PEEK_LINES)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if overflow_lines > 0 {
+                format!(
+                    "{shown}\n… {overflow_lines} more line{} — click to expand",
+                    if overflow_lines == 1 { "" } else { "s" }
+                )
+            } else {
+                shown
+            }
+        };
+        column = column.push(mono_block(body, failed, width, th));
     }
 
     let a11y = format!(

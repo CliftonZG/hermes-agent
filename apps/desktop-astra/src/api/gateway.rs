@@ -57,6 +57,8 @@ pub struct ToolCall {
     pub result: String,
     /// `None` while running, `Some(true)` when it failed.
     pub error: Option<bool>,
+    /// The call's arguments, pretty-printed as JSON; empty when none were sent.
+    pub args: String,
 }
 
 impl ToolCall {
@@ -73,12 +75,18 @@ impl ToolCall {
         } else {
             name
         };
+        let args = payload
+            .get("args")
+            .filter(|a| !matches!(a, Value::Null) && !matches!(a, Value::Object(m) if m.is_empty()))
+            .map(|a| serde_json::to_string_pretty(a).unwrap_or_default())
+            .unwrap_or_default();
         Self {
             id: id.to_owned(),
             name: name.to_owned(),
             context: str_of(payload, "context").to_owned(),
             result: String::new(),
             error: None,
+            args,
         }
     }
 
