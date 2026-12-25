@@ -94,6 +94,8 @@ class ServerActionBody(BaseModel):
 
 class EngineBody(BaseModel):
     engine: str                 # a registered engine name or alias
+    model: str | None = None    # single-model engines (uzu): the model to serve
+    start: bool = False         # also start the server now (and make its model the default)
 
 
 class ModelEjectBody(BaseModel):
@@ -302,8 +304,7 @@ def _spawn_job(job: dict[str, Any], name: str, body: Callable[[], None], *, fail
 
 # ── runtime / router plumbing ────────────────────────────────
 def _has_installed_engine(config: dict | None) -> bool:
-    section = (config or {}).get("local_runtime") or {}
-    return binaries.installed_engine(section.get("backend", "auto")) is not None
+    return binaries.engine_installed((config or {}).get("local_runtime") or {})
 
 
 def _refresh_runtime(skip_msg: str, profile: Optional[str] = None, *, require_engine: bool = True) -> None:
@@ -534,8 +535,10 @@ def _loaded_models(running: dict[str, Any]) -> tuple[dict[str, str], dict[str, A
     the preset decision) — the difference between 'fast' and 'why is my CPU busy', so it must be inspectable.
     'loading' is its own state (a 20-GB load in flight is the most important thing the pane can show)."""
     data = _router_request(running, "/models", timeout=3)
-    loaded = {m["id"]: m.get("status", {}).get("value", "unknown") for m in data.get("data", [])
-              if m.get("status", {}).get("value") in ("loaded", "ready", "loading")}
+    # A single-model engine (uzu) lists only the model it loaded, with no router status block.
+    loaded = {m["id"]: (m["status"] or {}).get("value", "unknown") if "status" in m else "loaded"
+              for m in data.get("data", [])}
+    loaded = {k: v for k, v in loaded.items() if v in ("loaded", "ready", "loading")}
     placement: dict[str, Any] = {}
     decisions = presets.read_preset_decisions()
     for model_id, state in loaded.items():
@@ -625,12 +628,43 @@ def _local_models_status():
 
 
 def _engine_fields(section: dict) -> dict[str, Any]:
-    """The configured inference engine and every registered one."""
+    """The configured inference engine, every registered one with whether it can launch here, and
+    which engine the running server actually is (it differs until a switch restarts it)."""
+    from hermes_cli.local_runtime.engines.base import engine_label, install_hint, locate_binary, served_models
+    from hermes_cli.local_runtime.recovery import read_state
+
     configured = str(section.get("engine") or "auto")
+    selected = resolve_engine_name(configured) or get_engine_strategy().spec.name
+
+    def row(strategy) -> dict[str, Any]:
+        spec = strategy.spec
+        if spec.backend_packages:
+            installed = binaries.installed_engine(section.get("backend", "auto")) is not None
+            hint = None if installed else "Install the runtime from this pane."
+        else:
+            installed = _quiet(lambda: locate_binary(strategy) is not None, False)
+            hint = None if installed else install_hint(strategy)
+        models = served_models(strategy, section)
+        return {"name": spec.name, "label": engine_label(strategy), "installed": installed,
+                "install_hint": hint, "single_model": not spec.router,
+                "model": (models or [None])[0] if models is not None else None}
+
+    state = _quiet(read_state, {}) if _state_endpoint() is not None else {}
     return {
-        "engine": resolve_engine_name(configured) or get_engine_strategy().spec.name,
-        "available_engines": [{"name": s.spec.name, "label": s.spec.name} for s in list_engines()],
+        "engine": selected,
+        "available_engines": [row(s) for s in list_engines()],
+        "serving_engine": (str(state.get("engine") or "llamacpp") if state else None),
+        "serving_model": state.get("model") if state else None,
     }
+
+
+def _require_router_engine(action: str) -> None:
+    """GGUF setup routes only make sense for a router engine; say so instead of failing later."""
+    strategy = _quiet(lambda: bootstrap.selected_strategy(_runtime_section()), None)
+    if strategy is not None and not strategy.spec.router:
+        raise HTTPException(status_code=409, detail=(
+            f"The {strategy.spec.label or strategy.spec.name} engine serves one configured model; "
+            f"switch the engine to llama.cpp to {action}."))
 
 
 # ── hardware: what this machine can do ───────────────────────
@@ -994,6 +1028,7 @@ def local_models_quickstart(body: QuickstartBody, profile: Optional[str] = None)
         # Refuse before the job can install an engine, download a model or bounce the
         # server; queuing first left all that work done behind a failed config write.
         config_write_allowed_or_409("set up the local model")
+        _require_router_engine("set up a downloaded model")
         entry, variant = _quickstart_target(body, hardware.probe_budget(planning=True))
         _tag, backend = _runtime_target()
         need_runtime = binaries.installed_engine(backend) is None
@@ -1088,20 +1123,63 @@ async def local_models_server(body: ServerActionBody, profile: Optional[str] = N
 
 @router.post("/api/local-models/engine")
 async def local_models_engine(body: EngineBody, profile: Optional[str] = None):
-    """Choose which inference engine the managed runtime launches. Applies at the next server start."""
+    """Choose which inference engine the managed runtime launches (and, for a single-model engine,
+    which model). A running server is restarted on the new engine; ``start`` also starts a stopped
+    one and makes a single-model engine's model the default. The restart runs as a job: a uzu
+    server downloads its model before it listens, which can take minutes."""
     name = resolve_engine_name(body.engine)
     if name is None:
         raise HTTPException(status_code=400, detail=f"unknown engine {body.engine!r}")
+    strategy = get_engine_strategy(name)
+    model = (body.model or "").strip() or None
+    if model is not None and strategy.spec.router:
+        raise HTTPException(status_code=400, detail=f"the {name} engine serves downloaded models; "
+                                                    "it takes no model setting")
 
-    def save() -> None:
+    def save() -> dict:
         with CONFIG_MUTATION_LOCK:
             config_write_allowed_or_409("save the inference engine")
             config = config_mod.load_config()
-            config.setdefault("local_runtime", {})["engine"] = name
+            section = config.setdefault("local_runtime", {})
+            section["engine"] = name
+            if model is not None:
+                sub = section.get(name)
+                section[name] = {**(sub if isinstance(sub, dict) else {}), "model": model}
             config_mod.save_config(config)
+            return config
 
-    await config_scoped_to_thread(profile, save)
-    return {"ok": True, "engine": name}
+    config = await config_scoped_to_thread(profile, save)
+    running = bootstrap.get_supervisor() is not None or _state_endpoint() is not None
+    if not (running or body.start):
+        return {"ok": True, "engine": name, "job_id": None}
+    if hint := binaries.missing_engine_hint(config):
+        raise HTTPException(status_code=409, detail=hint)
+    served = bootstrap.servable_model_ids(config)
+
+    job = _job("engine-switch", engine_label_for(strategy), model_id=served[0] if served else None)
+
+    def _run() -> None:
+        with _config_profile_scope(profile):
+            _step(job, "starting-server", f"Starting {engine_label_for(strategy)}"
+                  + (f" with {served[0]} (a first start downloads the model)" if not strategy.spec.router
+                     and served else ""))
+            with _server_control():
+                if bootstrap.get_supervisor() is not None:
+                    bootstrap.shutdown_local_runtime()
+                elif _state_endpoint() is not None:
+                    _terminate_state_pid()
+                _start_local_server(config_mod.load_config(), _SERVER_START_FAILED)
+                _set_runtime_enabled(True)
+            if body.start and not strategy.spec.router and served:
+                _assign_default(job, served[0])
+            _finish(job, f"{engine_label_for(strategy)} is running")
+
+    _spawn_job(job, "lr-engine-switch", _run, fail_msg="engine switch failed: %s", profile=profile)
+    return {"ok": True, "engine": name, "job_id": job["job_id"]}
+
+
+def engine_label_for(strategy) -> str:
+    return strategy.spec.label or strategy.spec.name
 
 
 # ── eject / activate ─────────────────────────────────────────
@@ -1129,7 +1207,11 @@ async def local_models_activate(body: ModelActivateBody, profile: Optional[str] 
     /api/model/set plus making sure the server is up. NO model loading (residency v2: models load on first
     inference; an empty router costs nothing). Kept as a job for UI continuity."""
     # Refuse before queuing the job: it starts the server and writes the default.
-    await config_scoped_to_thread(profile, lambda: config_write_allowed_or_409("activate a local model"))
+    def preflight() -> None:
+        config_write_allowed_or_409("activate a local model")
+        _require_router_engine("use a downloaded model")
+
+    await config_scoped_to_thread(profile, preflight)
     return _activate_model(body.model_id, profile)
 
 

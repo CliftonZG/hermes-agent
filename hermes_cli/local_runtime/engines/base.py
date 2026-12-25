@@ -55,6 +55,9 @@ class LaunchContext:
     """A per-model launch-policy file, when one was generated for this engine; else None."""
     extra_args: tuple[str, ...] = ()
     """Operator-supplied passthrough flags, appended verbatim after the engine's own argv."""
+    model: str | None = None
+    """The one model a single-model engine (``EngineSpec.router`` False) loads at startup; None for
+    a router, which serves everything in ``models_dir``."""
 
 
 @dataclass(frozen=True)
@@ -90,6 +93,40 @@ class EngineSpec:
     may use ``{"cpu": "<package>"}`` and ignore hardware selection."""
     health_route: str = "/health"
     """HTTP route that returns 200 when the server process is up (not necessarily model-ready)."""
+    router: bool = True
+    """True for a llama.cpp-style router (``/models``, ``/models/load``, ``/slots``, ``/metrics``,
+    preset files, many resident models). False for a server that loads exactly one model at
+    startup and serves only the OpenAI routes; boot then skips presets and idle unloading, and
+    the model comes from ``served_models`` instead of the GGUF directory."""
+    startup_timeout_s: int = 120
+    """How long boot waits for ``health_route``. An engine that downloads its model before it
+    binds the port needs far longer than one that loads lazily."""
+    label: str = ""
+    """Human-readable name for pickers; falls back to ``name``."""
+
+
+def engine_label(strategy: "EngineStrategy") -> str:
+    return strategy.spec.label or strategy.spec.name
+
+
+def locate_binary(strategy: "EngineStrategy") -> Path | None:
+    """The executable for an engine that is NOT installed through Hermes's package manager (it
+    defines ``locate_binary``), else None. PM-installed engines resolve via ``binaries``."""
+    finder = getattr(strategy, "locate_binary", None)
+    return finder() if callable(finder) else None
+
+
+def served_models(strategy: "EngineStrategy", section: dict) -> list[str] | None:
+    """The model ids a single-model engine is configured to serve, or None for a router (whose
+    models are the staged GGUFs). ``section`` is the ``local_runtime`` config section."""
+    hook = getattr(strategy, "served_models", None)
+    return list(hook(section)) if callable(hook) else None
+
+
+def install_hint(strategy: "EngineStrategy") -> str | None:
+    """Sentence telling the user how to install an engine Hermes cannot install itself."""
+    hook = getattr(strategy, "install_hint", None)
+    return hook() if callable(hook) else None
 
 
 @runtime_checkable
@@ -111,3 +148,8 @@ class EngineStrategy(Protocol):
         """Build the spawn command for ``ctx``. Pure: no I/O beyond probing the binary's own
         ``--help`` to pick a supported flag, and no process side effects."""
         ...
+
+    # Optional hooks (duck-typed; read through the helpers above):
+    #   locate_binary() -> Path | None     engines installed outside Hermes's package manager
+    #   served_models(section) -> list[str] single-model engines: the configured model id(s)
+    #   install_hint() -> str               what to tell a user whose engine binary is missing

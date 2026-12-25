@@ -156,9 +156,40 @@ def _installed(candidates: tuple[str, ...], allow_outdated: bool) -> Engine | No
     return None
 
 
+def engine_installed(section: dict | None) -> bool:
+    """Whether the engine ``local_runtime.engine`` selects can be launched: a PM build for a
+    router engine (llama.cpp), the user-installed binary for one Hermes doesn't install (uzu)."""
+    from hermes_cli.local_runtime.engines.base import locate_binary
+    from hermes_cli.local_runtime.engines.registry import get_engine_strategy
+
+    section = section or {}
+    try:
+        strategy = get_engine_strategy(section.get("engine") or "auto")
+    except KeyError:
+        return False
+    if strategy.spec.backend_packages:
+        return installed_engine(section.get("backend") or "auto") is not None
+    return locate_binary(strategy) is not None
+
+
 def missing_engine_hint(config: dict) -> str | None:
     """Only diagnose a missing engine after the caller has ruled out a serving endpoint."""
+    from hermes_cli.local_runtime.engines.base import install_hint, served_models
+    from hermes_cli.local_runtime.engines.registry import get_engine_strategy
+
     section = config.get("local_runtime") or {}
+    try:
+        strategy = get_engine_strategy(section.get("engine") or "auto")
+    except KeyError:
+        return (f"The local inference engine {section.get('engine')!r} is not available. "
+                "Choose another engine under Local models.")
+    if not strategy.spec.backend_packages:
+        if not engine_installed(section):
+            return install_hint(strategy) or f"The {strategy.spec.name} engine isn't installed."
+        if not served_models(strategy, section):
+            return (f"The {strategy.spec.label or strategy.spec.name} engine has no model chosen. "
+                    "Pick one under Local models.")
+        return None
     if installed_engine(section.get("backend") or "auto") is not None:
         return None
     return ("The local model server isn't running because the llama.cpp runtime is missing. "

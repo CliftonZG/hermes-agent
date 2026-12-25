@@ -97,6 +97,7 @@ class LlamaCppStrategy(DefaultRouterStrategy):
         binary_name="llama-server",
         backend_packages=LLAMACPP_BACKEND_PACKAGES,
         health_route="/health",
+        label="llama.cpp",
     )
 
     def build_launch_plan(self, ctx: LaunchContext) -> LaunchPlan:

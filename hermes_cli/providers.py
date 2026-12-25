@@ -637,8 +637,8 @@ def _has_staged_local_models() -> bool:
     """True when GGUFs are staged under the Hermes home's ``models/`` — the model the picker's Local
     row offers, which the runtime seam serves by booting/attaching a server on selection."""
     try:
-        from hermes_cli.local_runtime.bootstrap import staged_model_ids
-        return bool(staged_model_ids())
+        from hermes_cli.local_runtime.bootstrap import servable_model_ids
+        return bool(servable_model_ids())
     except Exception:
         return False
 

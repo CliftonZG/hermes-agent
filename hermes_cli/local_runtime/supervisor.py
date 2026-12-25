@@ -133,7 +133,8 @@ class LlamaServerSupervisor:
                  extra_args: list[str] | None = None,
                  log_path: Path | None = None,
                  preset_path: Path | None = None,
-                 engine: EngineStrategy | None = None):
+                 engine: EngineStrategy | None = None,
+                 model: str | None = None):
         # The exact engine binary (PM store path, backend-selected), handed
         # in by boot — the supervisor never discovers binaries itself: a
         # legacy-directory scan could resurrect bytes pm did not pin.
@@ -144,6 +145,8 @@ class LlamaServerSupervisor:
         # changing. The strategy is a pure argv builder — the supervisor keeps port/key/model policy.
         self.engine: EngineStrategy = engine or get_engine_strategy()
         self.models_dir = Path(models_dir)
+        # A single-model engine's one model (``EngineSpec.router`` False); None for a router.
+        self.model = model
         self.models_max = models_max
         self.port = port or _stable_port()
         self.api_key = _stable_api_key()
@@ -212,6 +215,7 @@ class LlamaServerSupervisor:
             models_max=self.models_max,
             preset_path=self.preset_path,
             extra_args=tuple(self.extra_args),
+            model=self.model,
         )
         plan = self.engine.build_launch_plan(ctx)
         cmd = list(plan.argv)
@@ -232,7 +236,12 @@ class LlamaServerSupervisor:
         # readiness probe racing the boot doesn't throw the app back to onboarding.
         self._write_state()
 
-    def start(self, timeout_s: int = 120) -> None:
+    @property
+    def startup_timeout_s(self) -> int:
+        return int(getattr(self.engine.spec, "startup_timeout_s", 120))
+
+    def start(self, timeout_s: int | None = None) -> None:
+        timeout_s = self.startup_timeout_s if timeout_s is None else timeout_s
         with self._lifecycle_lock:
             self._stopping = False
             self._stop_event.clear()
@@ -254,7 +263,10 @@ class LlamaServerSupervisor:
                        "start_time": get_process_start_time(proc.pid),
                        "executable": proc.exe(), "owner_pid": os.getpid(),
                        "owner_create_time": psutil.Process().create_time(),
-                       "owner_start_time": get_process_start_time(os.getpid())}
+                       "owner_start_time": get_process_start_time(os.getpid()),
+                       # Which engine and model this server runs, so another process (or a later
+                       # boot) can tell a llama.cpp router from a uzu server it must not adopt.
+                       "engine": self.engine.spec.name, "model": self.model}
         path = state_path()
         from hermes_constants import mkdir_under_hermes_home
         mkdir_under_hermes_home(path.parent)
@@ -304,7 +316,7 @@ class LlamaServerSupervisor:
                     stop_owned_group_survivors(proc.pid, proc=proc)
                     self._reap_orphaned_children()
                     self._spawn()
-                self._wait_health(120)
+                self._wait_health(self.startup_timeout_s)
                 if self.primary_model:
                     self.ensure_model_ready(self.primary_model)
             except Exception as exc:
@@ -397,7 +409,11 @@ class LlamaServerSupervisor:
     # ── model management (router endpoints) ──────────────────
 
     def models(self, timeout_s: int = 30) -> dict:
-        """{model_id: status_value} from GET /models."""
+        """{model_id: status_value} from GET /models. A single-model engine lists only the model
+        it loaded at startup (GET /v1/models), which is resident by definition."""
+        if not getattr(self.engine.spec, "router", True):
+            return {m["id"]: "loaded"
+                    for m in self._request("/v1/models", timeout_s=timeout_s).get("data", [])}
         return {m["id"]: m.get("status", {}).get("value", "unknown")
                 for m in self._request("/models", timeout_s=timeout_s).get("data", [])}
 
@@ -476,7 +492,12 @@ class LlamaServerSupervisor:
 
     def ensure_model_ready(self, model_id: str, timeout_s: int = 600) -> bool:
         """Load if needed, then prove readiness with a touch generation."""
-        status = self.models().get(model_id)
+        models = self.models()
+        if not getattr(self.engine.spec, "router", True) and model_id not in models and len(models) == 1:
+            # The server names its model by its resolved identifier, which may differ from the
+            # configured repo id or directory; it serves exactly one model either way.
+            model_id = next(iter(models))
+        status = models.get(model_id)
         if status is None:
             raise KeyError(f"model {model_id} not present in models dir")
         if status not in _RESIDENT:

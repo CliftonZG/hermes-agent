@@ -147,6 +147,43 @@ def staged_model_ids() -> list[str]:
     return [model_id_from_stem(p.stem) for p in staged_models()]
 
 
+def selected_strategy(section: dict | None):
+    """The engine strategy ``local_runtime.engine`` names (default llama.cpp). Raises KeyError for
+    an engine nobody registered, so a typo fails the boot loudly instead of serving llama.cpp."""
+    from hermes_cli.local_runtime.engines.registry import get_engine_strategy
+
+    return get_engine_strategy((section or {}).get("engine") or "auto")
+
+
+def servable_model_ids(config: dict | None = None) -> list[str]:
+    """Model ids the managed runtime serves under the configured engine: the staged GGUFs for a
+    router engine (llama.cpp), the configured model for a single-model engine (uzu). Pickers and
+    validation use this; download/delete code that means GGUF files keeps ``staged_model_ids``."""
+    from hermes_cli.local_runtime.engines.base import served_models
+
+    try:
+        if config is None:
+            from hermes_cli.config import load_config_readonly
+
+            config = load_config_readonly()
+        strategy = selected_strategy((config or {}).get("local_runtime") or {})
+    except Exception:
+        return staged_model_ids()
+    served = served_models(strategy, (config or {}).get("local_runtime") or {})
+    return staged_model_ids() if served is None else served
+
+
+def _state_runs(strategy, model: str | None) -> bool:
+    """True when the recorded server runs ``strategy`` (and, for a single-model engine, ``model``).
+    Records written before engines were pluggable carry no engine: they are llama.cpp routers."""
+    from hermes_cli.local_runtime.recovery import read_state
+
+    state = read_state()
+    if str(state.get("engine") or "llamacpp") != strategy.spec.name:
+        return False
+    return strategy.spec.router or state.get("model") == model
+
+
 def _presets_stale() -> bool:
     """True when a staged model has no section in the preset INI — it would autoload with stock
     fit instead of a policy decision."""
@@ -426,6 +463,17 @@ def ensure_local_runtime(config: dict, force: bool = False) -> object | None:
     if _SUPERVISOR is not None:
         return _SUPERVISOR
 
+    # Which inference engine to manage. ``engine:`` in config selects it (name or alias);
+    # absent/"auto" is the default (llama.cpp). ``backend:`` stays the HARDWARE selector
+    # (cuda/vulkan/…) within that engine, unchanged.
+    try:
+        strategy = selected_strategy(section)
+    except KeyError as exc:
+        logger.warning("managed local runtime unavailable: %s", exc)
+        return None
+    if not strategy.spec.router:
+        return _ensure_single_model_runtime(section, strategy, force=force)
+
     try:
         adopt_legacy_models()
     except OSError as exc:  # an unreadable profiles dir must not block serving what's staged
@@ -450,22 +498,22 @@ def ensure_local_runtime(config: dict, force: bool = False) -> object | None:
     with _cross_process_boot_lock():
         state = _state_endpoint()
         if state is not None:
-            if not _presets_stale():
+            if not _state_runs(strategy, None):
+                logger.info("the running server is a different engine; replacing it with %s",
+                            strategy.spec.name)
+                _stop_state_server()
+            elif not _presets_stale():
                 logger.info("managed llama-server already running (another process)")
                 return None
-            logger.info("running server's presets predate the staged models; "
-                        "replacing it so every model launches with a policy")
-            _stop_state_server()
+            else:
+                logger.info("running server's presets predate the staged models; "
+                            "replacing it so every model launches with a policy")
+                _stop_state_server()
 
         try:
             from hermes_cli.local_runtime.binaries import installed_engine
-            from hermes_cli.local_runtime.engines.registry import get_engine_strategy
             from hermes_cli.local_runtime.supervisor import LlamaServerSupervisor
 
-            # Which inference engine to manage. ``engine:`` in config selects it (name or alias);
-            # absent/"auto" is the default (llama.cpp). ``backend:`` stays the HARDWARE selector
-            # (cuda/vulkan/…) within that engine, unchanged.
-            strategy = get_engine_strategy(section.get("engine") or "auto")
             engine = installed_engine(section.get("backend", "auto"))
             if engine is None:
                 logger.info("local runtime enabled but no PM engine installed; use the Local Models pane")
@@ -497,6 +545,59 @@ def ensure_local_runtime(config: dict, force: bool = False) -> object | None:
             return sup
         except Exception as exc:
             _SERVING_ENGINE = None
+            logger.warning("managed local runtime unavailable: %s", exc)
+            return None
+
+
+def _ensure_single_model_runtime(section: dict, strategy, *, force: bool) -> object | None:
+    """Boot an engine that loads one model at startup (uzu). Same supervisor, state file, stable
+    port and key as the router path, so provider resolution and the desktop find it unchanged; no
+    presets, residency cap or idle sweeper, which all need the router's model endpoints."""
+    global _SUPERVISOR, _SERVING_ENGINE
+    from hermes_cli.local_runtime.engines.base import locate_binary, served_models
+
+    models = served_models(strategy, section) or []
+    if not models:
+        logger.info("local runtime engine %s has no model configured (local_runtime.%s.model)",
+                    strategy.spec.name, strategy.spec.name)
+        return None
+    model = models[0]
+    binary = locate_binary(strategy)
+    if binary is None:
+        logger.info("local runtime engine %s is not installed", strategy.spec.name)
+        return None
+
+    from hermes_cli.local_runtime.endpoint import _state_endpoint
+
+    with _cross_process_boot_lock():
+        if _state_endpoint() is not None:
+            if _state_runs(strategy, model) and not force:
+                logger.info("managed %s server already running (another process)", strategy.spec.name)
+                return None
+            _stop_state_server()
+        try:
+            from hermes_cli.local_runtime.supervisor import LlamaServerSupervisor
+
+            mdir = models_dir()
+            sup = LlamaServerSupervisor(binary, mdir, models_max=1,
+                                        port=int(section.get("port", 0)) or None,
+                                        engine=strategy, model=model,
+                                        log_path=mdir.parent / "logs" / f"{strategy.spec.name}-server.log")
+            # _SERVING_ENGINE stays None: it names a PM llama.cpp build whose --list-devices the
+            # hardware probes run, and this engine is neither.
+            _SERVING_ENGINE = None
+            try:
+                sup.start()
+            except Exception:
+                with suppress(Exception):
+                    sup.stop()
+                raise
+            sup.primary_model = model
+            _SUPERVISOR = sup
+            _stop_at_exit()
+            logger.info("managed %s server up at %s (model=%s)", strategy.spec.name, sup.base_url, model)
+            return sup
+        except Exception as exc:
             logger.warning("managed local runtime unavailable: %s", exc)
             return None
 

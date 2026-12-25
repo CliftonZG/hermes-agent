@@ -9,6 +9,7 @@ it is, so adding an engine never edits them: write a strategy, call ``register_e
                  ``LaunchPlan`` dataclasses.
 - ``registry`` — ``register_engine`` / ``get_engine_strategy`` / ``list_engines`` (extension point).
 - ``llamacpp`` — the built-in llama.cpp strategy (the default engine).
+- ``uzu``      — the built-in mirai/uzu strategy (single-model, Apple Silicon, user-installed).
 
 Names resolve on first access, matching the parent package: a shipped updater may import a submodule
 from the new checkout while still holding older first-party modules, so eager re-export is avoided.
@@ -17,11 +18,13 @@ from the new checkout while still holding older first-party modules, so eager re
 from importlib import import_module
 
 _EXPORTS = {
-    "base": ("EngineSpec", "EngineStrategy", "LaunchContext", "LaunchPlan"),
+    "base": ("EngineSpec", "EngineStrategy", "LaunchContext", "LaunchPlan", "engine_label",
+             "install_hint", "locate_binary", "served_models"),
     "registry": ("EngineConflictError", "all_engine_aliases", "get_engine_strategy",
                  "list_engines", "register_engine", "resolve_engine_name"),
     "llamacpp": ("DefaultRouterStrategy", "LlamaCppStrategy", "LLAMACPP_ALIASES",
                  "LLAMACPP_BACKEND_PACKAGES"),
+    "uzu": ("UzuStrategy", "UZU_ALIASES", "DEFAULT_UZU_MODEL"),
 }
 _SOURCE = {name: module for module, names in _EXPORTS.items() for name in names}
 

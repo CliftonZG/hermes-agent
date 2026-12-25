@@ -106,6 +106,7 @@ def _ensure_builtins() -> None:
         from importlib import import_module
 
         import_module("hermes_cli.local_runtime.engines.llamacpp")
+        import_module("hermes_cli.local_runtime.engines.uzu")
 
 
 def _reset_for_tests() -> None:

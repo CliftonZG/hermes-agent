@@ -151,7 +151,7 @@ def _boot_in_flight(config: dict | None) -> bool:
         section = (_load_config_if_none(config) or {}).get("local_runtime") or {}
         if not section.get("enabled"):
             return False
-        from hermes_cli.local_runtime.binaries import installed_engine
+        from hermes_cli.local_runtime.binaries import engine_installed
 
-        return installed_engine(section.get("backend") or "auto") is not None
+        return engine_installed(section)
     return False
