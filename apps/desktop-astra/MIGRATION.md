@@ -90,8 +90,12 @@ missing, what was added, the test that proves it.
    single-line field dispatches the current text, mirroring `on_slider_change`) plus `TestScene`
    field accessors (`field_value` / `set_field_value` / `focus_field`). Tests:
    `single_line_field_submits_its_text_on_enter`, `text_handler_registers_invokes_with_value_and_clears`.
-   _Remaining:_ reading/writing a field from a click or arbitrary handler (needed for a Send button
-   and composer auto-clear) is still missing — the next gap.
+5. **Handlers couldn't read/write fields they don't own** (astra-ui `240bc6b`). A click handler
+   (e.g. a Send button) could not read the composer text nor clear it, since closures have no host
+   reference. Added a per-window field-value bus: the host publishes named field values each frame
+   (`current_field_value`) and drains handler-queued writes each frame
+   (`request_set_field_value`). Unblocked the chat Send button and composer auto-clear. Tests in
+   `callbacks.rs` and `test_scene.rs`.
 
 ## Status
 
@@ -111,11 +115,10 @@ missing, what was added, the test that proves it.
   (loading → loaded); actions apply optimistic local transitions until the mutating API endpoints
   land. 7 pane tests + 2 app wiring tests.
 - [x] **Chat area** — message model (role/text/timestamp), scrollable transcript of role-styled
-  bubbles (user trailing, others leading; each bubble a11y-labeled `"<role>: <text>"`), and an
-  Enter-to-send composer bound to a `messages` signal. Submitting appends the user message plus a
-  placeholder assistant reply (real streaming awaits the prompt protocol). 8 chat tests + 2 app
-  wiring tests. Known limits, both blocked on one remaining framework hook (reading/writing a field
-  from a non-`on_text_submit` context): no Send *button* yet, and the composer isn't auto-cleared
-  after send — Enter-to-send is the working path.
+  bubbles (user trailing, others leading; each bubble a11y-labeled `"<role>: <text>"`), and a
+  composer with **both Enter-to-send and a Send button**, bound to a `messages` signal. The Send
+  button reads the live field via the field-value bus; both paths clear the input after sending.
+  Submitting appends the user message plus a placeholder assistant reply (real streaming awaits
+  the prompt protocol). 10 chat tests + 2 app wiring tests.
 - [ ] Live fetch loop — drive panes from a real `ApiClient` (HTTP transport + refresh tick)
 - [ ] Session list (conversation sidebar) + real prompt/stream protocol

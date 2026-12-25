@@ -5,33 +5,53 @@
 //! the app reads the field value, appends a message, and clears the field.
 
 use astra::prelude::*;
+use astra::widgets::{current_field_value, request_set_field_value};
 
 use crate::theme::Palette;
 
-/// Stable field id for the composer input, so the app can read and clear its value.
+use std::rc::Rc;
+
+/// Stable field id for the composer input, so the app and the Send button can read and clear it.
 pub const COMPOSER_FIELD_ID: &str = "chat.composer";
 
 /// Build the composer. `on_submit` fires with the message text when the user presses Enter in the
-/// input. A single-line [`text_field`] is used so Enter submits via `on_text_submit`.
-///
-/// Enter-to-send is the working submit path today. A Send *button* needs to read the field from a
-/// click handler, which the framework cannot yet do (click closures have no app access) — that is
-/// the next astra-ui gap to close; until then the composer is keyboard-submit only, which is the
-/// primary interaction anyway.
+/// input or clicks Send. A single-line [`text_field`] submits on Enter via `on_text_submit`; the
+/// Send button reads the field's live value through the field-value bus and routes it to the same
+/// handler. Both paths clear the input afterward by queueing a field write.
 #[must_use]
 pub fn composer(width: f32, palette: Palette, on_submit: impl Fn(String) + 'static) -> impl View {
-    let input = text_field("Message Hermes…  (press Enter to send)")
+    let on_submit = Rc::new(on_submit);
+    let enter_submit = Rc::clone(&on_submit);
+
+    let input = text_field("Message Hermes…  (Enter to send)")
         .field_id(COMPOSER_FIELD_ID)
-        .width(width - 24.0)
+        .width(width - 110.0)
         .foreground(palette.text)
         .background(palette.window_bg)
         .rounded(10.0)
         .pad(10.0)
         .a11y_label("Message composer")
-        .on_text_submit(on_submit);
+        .on_text_submit(move |text| {
+            enter_submit(text);
+            // Clear the input after an Enter submission.
+            request_set_field_value(COMPOSER_FIELD_ID, "");
+        });
+
+    let button_submit = Rc::clone(&on_submit);
+    let send = button("Send")
+        .style(ButtonStyle::Primary)
+        .a11y_label("Send")
+        .on_click(move || {
+            // A click handler can't receive the field text as an argument; read it from the bus.
+            let text = current_field_value(COMPOSER_FIELD_ID).unwrap_or_default();
+            button_submit(text);
+            request_set_field_value(COMPOSER_FIELD_ID, "");
+        });
 
     HStack::new(10.0)
         .push(input)
+        .push(send)
+        .align_items(CrossAlign::End)
         .fill_width()
         .pad(12.0)
         .background(palette.surface_bg)
@@ -67,16 +87,24 @@ mod tests {
     }
 
     #[test]
-    fn pressing_enter_submits_the_current_text() {
+    fn has_a_send_button() {
+        let mut s = scene();
+        let frame = s.render(composer(700.0, Palette::dark(), |_| {}));
+        assert!(frame.semantics.iter().any(|n| n.label == "Send"));
+    }
+
+    #[test]
+    fn pressing_enter_submits_then_clears_the_input() {
         let submitted: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&submitted);
         let mut s = scene();
-        s.render_with(move || {
+        let build = move || {
             let sink = Rc::clone(&sink);
             composer(700.0, Palette::dark(), move |text| {
                 sink.borrow_mut().push(text)
             })
-        });
+        };
+        s.render_with(build.clone());
         s.focus_field(COMPOSER_FIELD_ID);
         s.set_field_value(COMPOSER_FIELD_ID, "hello hermes");
         let outcome = s.dispatch(UiEvent::KeyDown {
@@ -85,5 +113,27 @@ mod tests {
         });
         assert!(outcome.handled);
         assert_eq!(&*submitted.borrow(), &["hello hermes".to_string()]);
+        s.render_with(build);
+        assert_eq!(s.field_value(COMPOSER_FIELD_ID).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn clicking_send_submits_the_live_field_text_then_clears() {
+        let submitted: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&submitted);
+        let mut s = scene();
+        let build = move || {
+            let sink = Rc::clone(&sink);
+            composer(700.0, Palette::dark(), move |text| {
+                sink.borrow_mut().push(text)
+            })
+        };
+        s.render_with(build.clone());
+        s.set_field_value(COMPOSER_FIELD_ID, "via the button");
+        s.render_with(build.clone()); // publish the field value to the bus
+        assert!(s.click_label_action("Send"));
+        assert_eq!(&*submitted.borrow(), &["via the button".to_string()]);
+        s.render_with(build);
+        assert_eq!(s.field_value(COMPOSER_FIELD_ID).as_deref(), Some(""));
     }
 }
